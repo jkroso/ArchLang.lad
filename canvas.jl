@@ -9,7 +9,7 @@
 @use "./source_edit" can_resize_room rewrite_room_dimension snap_mm format_dim
 @use "./host" palette surface_back sans_font rasterize_svg forget_svg!
 
-const SVG_CACHE_DIR = joinpath(tempdir(), "archlang_ladder_svg")
+svg_cache_dir() = joinpath(tempdir(), "archlang_ladder_svg")
 const SVG_BUCKETS = (1000, 1600, 2400, 3200)
 const MAX_SVG_CACHE = 8
 const FIT_PADDING = 16.0
@@ -109,9 +109,10 @@ ensure_svg_file!(c::ArchCanvas, res::PlanResult) = begin
   isempty(res.svg) && return ""
   h = isempty(res.source_hash) ? bytes2hex(sha256(res.svg)) : res.source_hash
   c.svg_file_hash == h && isfile(c.svg_file_path) && return c.svg_file_path
-  mkpath(SVG_CACHE_DIR)
+  dir = svg_cache_dir()
+  mkpath(dir)
   tag = first(h, min(16, length(h)))
-  path = joinpath(SVG_CACHE_DIR, "plan_$(string(objectid(c), base=16))_$(tag).svg")
+  path = joinpath(dir, "plan_$(string(objectid(c), base=16))_$(tag).svg")
   if !isfile(path)
     tmp = path * ".tmp.$(getpid())"
     write(tmp, res.svg)
@@ -818,7 +819,7 @@ onpinch(c::ArchCanvas, ev::Pinch) = begin
   handled
 end
 
-export SVG_CACHE_DIR, SVG_BUCKETS, MAX_SVG_CACHE, HANDLE_HIT_PX, RoomHandle, EdgeDrag, ArchCanvas,
+export svg_cache_dir, SVG_BUCKETS, MAX_SVG_CACHE, HANDLE_HIT_PX, RoomHandle, EdgeDrag, ArchCanvas,
        bucket_side, ensure_svg_file!, svg_image_key, set_canvas_result!, effective_view_box, fit_transform,
        canvas_transform, plan_to_screen, screen_to_plan, fit_view!, zoom_at!,
        room_handles, hit_handle, hit_element, format_dim_human, hover_badge_text,

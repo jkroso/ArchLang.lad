@@ -300,8 +300,12 @@ save_arch!(v::ArchView) = begin
     v.on_commit_source !== nothing && v.on_commit_source(v.source)
     save_host_page!(v)
   elseif !isempty(v.path)
-    save_file!(v)
-    notify_news!(:archlang_save, "Saved", basename(v.path); in_window=host_editor(v))
+    try
+      save_file!(v)
+      notify_news!(:archlang_save, "Saved", basename(v.path); in_window=host_editor(v))
+    catch err
+      notify_toast!(:arch_save, "Couldn't save floor plan", sprint(showerror, err); kind=:error, in_window=host_editor(v))
+    end
   end
   v
 end
@@ -337,7 +341,9 @@ end
 
 jump_to_line!(v::ArchView, line::Int) = begin
   line > 0 || return v
-  v.on_jump_line !== nothing && v.on_jump_line(line)
+  if v.on_jump_line !== nothing && v.on_jump_line(line) === true
+    return v
+  end
   v.mode === :split || set_mode!(v, :split)
   sub = ensure_code_sub!(v)
   if sub !== nothing
@@ -906,6 +912,9 @@ end
 
 describe(v::ArchView) = begin
   wire_canvas!(v)
+  if v.compiling || v.glb_loading || v.installing_deps || v.exporting > 0 || v.pending_compile_at > 0.0
+    window_of(v) !== nothing && redraw_in!(v, 0.05)
+  end
   pal = palette()
   main_pane = if v.mode === :plan2d
     v.canvas
@@ -935,5 +944,5 @@ end
 
 export COMPILE_DEBOUNCE_SEC, EXPORT_FORMATS, ArchView, ArchButton, ArchDrawerRow, ArchCodePane,
        wire_canvas!, active_result, needs_3d, edited, summary_text, lint_counts,
-       set_source!, save_file!, save_arch!, reload_file!, set_mode!, jump_to_line!,
+       set_source!, save_file!, save_arch!, pull_code_sub!, reload_file!, set_mode!, jump_to_line!,
        export_plan!, sync_code_buffer!, handle_code_key!, start_install_deps!, tick!, act!
