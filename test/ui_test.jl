@@ -1,12 +1,14 @@
 @use Test: @testset, @test, @test_throws
-@use "github.com/jkroso/MiniFB.jl" Keys
-@use "github.com/jkroso/UI.jl" Box width height describe px STLViewer cursor save_scene handled
-@use "../model" RoomInfo WallInfo OpeningInfo PlanResult
+@use "github.com/jkroso/MiniFB.jl" Window Keys KeyPress KeyRelease onkey
+@use "github.com/jkroso/UI.jl" Box width height describe px STLViewer show! rect frame cursor save_scene handled focus onblur
+@use "../model" RoomInfo WallInfo OpeningInfo FurnitureInfo Box3D GlbData PlanResult
 @use "../engine" => E
 @use "../source_edit" starter_plan
 @use "../host" => H
 @use "../canvas" ArchCanvas MAX_SVG_CACHE bucket_side ensure_svg_file! svg_image_key fit_transform plan_to_screen screen_to_plan fit_view! zoom_at! room_handles hit_handle hit_element hover_badge_text pointer_down! pointer_move! pointer_up!
-@use "../arch_view" ArchView active_result needs_3d edited summary_text lint_counts set_source! save_file! reload_file! set_mode! jump_to_line! export_plan! tick! act!
+@use "../pick3d" BOX3D_PRIORITY Arch3DStage pick_box3d stl_sight stl_depth_hit pick_3d_at
+@use "../inspector" PropButton PropField commit_prop_field! find_selected_object apply_property_edit
+@use "../arch_view" ArchView active_result needs_3d edited summary_text lint_counts has_selection select_object! apply_inspector_edit! set_source! save_file! reload_file! set_mode! jump_to_line! export_plan! tick! act!
 
 const TEST_PLAN = """
 plan "UI Test Studio" {
@@ -183,8 +185,12 @@ try
       inner = RoomInfo(id="inner", label="Inner", x=1000.0, y=1000.0, w=2000.0, h=1500.0, area_m2=3.0, line=3)
       round_rm = RoomInfo(id="round", label="Round", x=7000.0, y=1000.0, w=2000.0, h=2000.0, area_m2=3.14, line=4)
       door = OpeningInfo(id="door_1", kind="door", x=2000.0, y=1750.0, width=900.0, line=5)
+      win = OpeningInfo(id="win_1", kind="window", x=3000.0, y=0.0, width=1500.0, line=6)
+      op = OpeningInfo(id="open_1", kind="opening", x=4500.0, y=1500.0, width=1200.0, line=7)
+      sofa = FurnitureInfo(id="sofa_1", category="sofa", room="outer", x=3400.0, y=2200.0, w=900.0, h=2000.0, line=8)
+      table = FurnitureInfo(id="table_1", category="coffee_table", room="outer", x=3600.0, y=2500.0, w=400.0, h=400.0, line=9)
       wall = WallInfo(id="wall_ext", category="exterior", thickness=200.0, closed=true,
-                      points=[(0.0, 0.0), (6000.0, 0.0), (6000.0, 4000.0), (0.0, 4000.0)], line=6)
+                      points=[(0.0, 0.0), (6000.0, 0.0), (6000.0, 4000.0), (0.0, 4000.0)], line=10)
 
       # Handles for resizable (:east, :south) vs non-resizable rooms
       hs = room_handles(outer, src)
@@ -198,36 +204,54 @@ try
         ok = true,
         view_box = (-500.0, -500.0, 10000.0, 5000.0),
         rooms = [outer, inner, round_rm],
-        openings = [door],
+        openings = [door, win, op],
+        furniture = [sofa, table],
         walls = [wall],
       )
       c = ArchCanvas(result=res, source=src, last_box=(0.0, 0.0, 1000.0, 500.0))
 
-      # 1. Opening wins over overlapping inner & outer rooms
+      # 1. Openings win over overlapping rooms/furniture and return normalized kinds (:door, :window, :opening)
       dx, dy = plan_to_screen(c, door.x, door.y)
       hit_d = hit_element(c, dx, dy)
-      @test hit_d !== nothing && hit_d[1] === :opening && hit_d[2].id == "door_1"
+      @test hit_d !== nothing && hit_d[1] === :door && hit_d[2].id == "door_1"
 
-      # 2. Smallest room wins when nested (away from door)
+      wnx, wny = plan_to_screen(c, win.x, win.y)
+      hit_win = hit_element(c, wnx, wny)
+      @test hit_win !== nothing && hit_win[1] === :window && hit_win[2].id == "win_1"
+
+      opx, opy = plan_to_screen(c, op.x, op.y)
+      hit_op = hit_element(c, opx, opy)
+      @test hit_op !== nothing && hit_op[1] === :opening && hit_op[2].id == "open_1"
+
+      # 2. Furniture wins over enclosing room, and smallest furniture wins when overlapping
+      sfx, sfy = plan_to_screen(c, 3500.0, 2300.0)
+      hit_sf = hit_element(c, sfx, sfy)
+      @test hit_sf !== nothing && hit_sf[1] === :furniture && hit_sf[2].id == "sofa_1"
+
+      tbx, tby = plan_to_screen(c, 3800.0, 2700.0)
+      hit_tb = hit_element(c, tbx, tby)
+      @test hit_tb !== nothing && hit_tb[1] === :furniture && hit_tb[2].id == "table_1"
+
+      # 3. Smallest room wins when nested (away from door & furniture)
       ix, iy = plan_to_screen(c, 1300.0, 1300.0)
       hit_i = hit_element(c, ix, iy)
       @test hit_i !== nothing && hit_i[1] === :room && hit_i[2].id == "inner"
 
-      # 3. Outer room hits outside inner room
-      ox, oy = plan_to_screen(c, 5000.0, 3500.0)
+      # 4. Outer room hits outside inner room & furniture
+      ox, oy = plan_to_screen(c, 5200.0, 3500.0)
       hit_o = hit_element(c, ox, oy)
       @test hit_o !== nothing && hit_o[1] === :room && hit_o[2].id == "outer"
 
-      # 4. Wall hits along exterior edge just outside room bbox
-      wx, wy = plan_to_screen(c, 3000.0, -20.0)
+      # 5. Wall hits along exterior edge just outside room bbox (away from window)
+      wx, wy = plan_to_screen(c, 1200.0, -20.0)
       hit_w = hit_element(c, wx, wy)
       @test hit_w !== nothing && hit_w[1] === :wall && hit_w[2].id == "wall_ext"
 
-      # 5. Empty space returns nothing
+      # 6. Empty space returns nothing
       ex, ey = plan_to_screen(c, -450.0, -450.0)
       @test hit_element(c, ex, ey) === nothing
 
-      # 6. hit_handle detects selected room's handle within HANDLE_HIT_PX
+      # 7. hit_handle detects selected room's handle within HANDLE_HIT_PX
       c.selected_kind = :room
       c.selected_id = "outer"
       hx, hy = plan_to_screen(c, east.x, east.y)
@@ -235,9 +259,13 @@ try
       @test hh !== nothing && hh.edge === :east && hh.axis === :w
       @test hit_handle(c, hx + 30.0, hy) === nothing
 
-      # Badge text formatting
+      # Badge text formatting for all object kinds
       @test hover_badge_text(:room, outer) == "Outer · 6m × 4m · 24.0 m²"
-      @test hover_badge_text(:opening, door) == "Door · 900mm"
+      @test hover_badge_text(:door, door) == "Door · 900mm"
+      @test hover_badge_text(:window, win) == "Window · 1.5m"
+      @test hover_badge_text(:opening, op) == "Opening · 1.2m"
+      @test hover_badge_text(:furniture, sofa) == "Sofa · 900mm × 2m"
+      @test hover_badge_text(:furniture, table) == "Coffee table · 400mm × 400mm"
       @test hover_badge_text(:wall, wall) == "Exterior wall · 200mm"
     end
 
@@ -259,7 +287,7 @@ try
         result = res,
         source = src,
         last_box = (0.0, 0.0, 700.0, 500.0),
-        on_select = (k, e) -> push!(selected_events, (k, e.id)),
+        on_select = (k, e) -> push!(selected_events, (k, e === nothing ? nothing : e.id)),
         on_jump_source = ln -> push!(jumped_lines, ln),
         on_drag_preview = s -> push!(previews, s),
         on_drag_commit = s -> push!(commits, s),
@@ -351,7 +379,7 @@ try
       pointer_move!(c, shx, shy; left_held=false)
       @test cursor(c) === :ns
 
-      # Background press + drag pans canvas and uses :grabbing cursor
+      # Background press + drag (>= 4px) pans canvas and keeps current selection intact
       bx, by = plan_to_screen(c, -450.0, -450.0)
       @test pointer_down!(c, bx, by; now=30.0) === :pan
       @test cursor(c) === :grabbing
@@ -359,6 +387,18 @@ try
       @test !c.fit && c.pan_x ≈ 40.0 && c.pan_y ≈ 25.0
       pointer_up!(c)
       @test c.panning === nothing
+      @test c.selected_kind === :room && c.selected_id == "living"
+
+      # Background clean click (< 4px movement) clears selection and fires on_select(nothing, nothing)
+      empty!(selected_events)
+      fit_view!(c)
+      bx2, by2 = plan_to_screen(c, -450.0, -450.0)
+      @test pointer_down!(c, bx2, by2; now=35.0) === :pan
+      pointer_move!(c, bx2 + 1.5, by2 - 1.0; left_held=true, now=35.02)
+      @test c.fit  # sub-4px jitter does not break fit mode
+      pointer_up!(c)
+      @test c.selected_kind === nothing && isempty(c.selected_id)
+      @test selected_events == [(nothing, nothing)]
     end
 
     @testset "ArchView state machine, compile, last_good, file I/O, and lazy 3D GLB" begin
@@ -608,6 +648,469 @@ try
           H.set_ladder!(nothing)
         end
       end
+    end
+
+    @testset "3D depth-buffer picking (pick3d.jl + real STLViewer render)" begin
+      # 1. Pure pick_box3d priority and volume tie-breaking
+      boxes = Box3D[
+        Box3D(kind="room", id="living", min=(0.0, 0.0, 0.0), max=(4.6, 4.0, 2.8)),
+        Box3D(kind="wall", id="exterior", min=(-0.2, -0.2, 0.0), max=(4.8, 0.2, 2.8)),
+        Box3D(kind="window", id="window_1", min=(1.4, -0.1, 0.9), max=(3.2, 0.1, 2.1)),
+        Box3D(kind="door", id="door_1", min=(0.4, -0.1, 0.0), max=(1.3, 0.1, 2.1)),
+        Box3D(kind="furniture", id="sofa_1", min=(0.2, 1.0, 0.0), max=(1.1, 3.0, 0.85)),
+        Box3D(kind="furniture", id="cushion_1", min=(0.3, 1.5, 0.4), max=(0.8, 2.0, 0.7)),
+      ]
+      # Window beats enclosing wall & room
+      @test pick_box3d(boxes, (2.2, 0.0, 1.5)) == (:window, "window_1")
+      # Door beats enclosing wall & room
+      @test pick_box3d(boxes, (0.8, 0.0, 1.0)) == (:door, "door_1")
+      # Smaller furniture beats larger furniture & enclosing room
+      @test pick_box3d(boxes, (0.5, 1.7, 0.5)) == (:furniture, "cushion_1")
+      # Larger furniture beats enclosing room
+      @test pick_box3d(boxes, (0.5, 2.5, 0.5)) == (:furniture, "sofa_1")
+      # Wall away from openings beats room
+      @test pick_box3d(boxes, (4.2, 0.0, 1.5)) == (:wall, "exterior")
+      # Open room interior picks room
+      @test pick_box3d(boxes, (3.0, 2.5, 1.0)) == (:room, "living")
+      # Out of bounds returns nothing
+      @test pick_box3d(boxes, (50.0, 50.0, 50.0)) === nothing
+
+      # 2. Real GlbData + real offscreen STLViewer render via Window + frame -> depth buffer pick & empty studio pick
+      src3d = starter_plan("Pick 3D Studio")
+      glb = E.compile_glb_data_sync(src3d; roof=false)
+      @test !isempty(glb.bytes) && !isempty(glb.boxes)
+      viewer = STLViewer(path="pick3d.glb", fill=true, foot=false)
+      show!(viewer, glb.bytes)
+      picks = Any[]
+      mock_view = (glb_data = glb,)
+      stage = Arch3DStage(viewer=viewer, of=mock_view, on_pick=h -> push!(picks, h))
+      w3d = Window(Box(width(640px), height(480px), stage), size=(640px, 480px))
+      frame(w3d)
+      @test rect(viewer) !== nothing
+      @test !isempty(viewer.picture.depth)
+
+      # Also verify offscreen Skia save_scene renders cleanly
+      mktempdir() do dir
+        p3d = joinpath(dir, "pick3d.png")
+        save_scene(p3d, Box(width(640px), height(480px), viewer), (640px, 480px))
+        @test isfile(p3d) && filesize(p3d) > 500
+      end
+
+      # Empty studio corner returns nothing
+      @test stl_depth_hit(viewer, (4px, 4px)) === nothing
+      @test pick_3d_at(viewer, glb, (4px, 4px)) === nothing
+
+      # Project box centers onto screen and confirm depth hit resolves to real objects
+      area = rect(viewer).children[1]
+      aw, ah = Float64(area.width.value), Float64(area.height.value)
+      right, up, near = stl_sight(viewer.turn, viewer.tilt)
+      focal_px = 0.48 * min(aw, ah) * viewer.zoom * sqrt(Float64(4f0)^2 - 1.0)
+      project_world(pw) = begin
+        pn = ((pw[1] - glb.middle[1]) / glb.reach,
+              (pw[2] - glb.middle[2]) / glb.reach,
+              (pw[3] - glb.middle[3]) / glb.reach)
+        dot3(a, b) = Float64(a[1]) * b[1] + Float64(a[2]) * b[2] + Float64(a[3]) * b[3]
+        k = focal_px / (4.0 - dot3(near, pn))
+        sx = Float64(area.left.value) + aw / 2.0 + viewer.shift[1] + k * dot3(right, pn)
+        sy = Float64(area.top.value) + ah / 2.0 + viewer.shift[2] - k * dot3(up, pn)
+        (px(sx), px(sy))
+      end
+
+      picked_any = false
+      picked_kinds = Set{Symbol}()
+      hit_pos = nothing
+      for b in glb.boxes
+        center = ((b.min[1] + b.max[1]) / 2.0, (b.min[2] + b.max[2]) / 2.0, (b.min[3] + b.max[3]) / 2.0)
+        pos = project_world(center)
+        hit = pick_3d_at(viewer, glb, pos)
+        if hit !== nothing
+          picked_any = true
+          push!(picked_kinds, hit[1])
+          hit_pos === nothing && (hit_pos = pos)
+        end
+      end
+      @test picked_any
+      @test !isempty(picked_kinds)
+      @test hit_pos !== nothing
+
+      # 3. Arch3DStage event handling: drag ignores, single click picks, double-click ignores, background deselects
+      fake_win(pos) = (mouse = pos,)
+      # Drag release (viewer.clicked == 0.0) does NOT pick
+      viewer.clicked = 0.0
+      @test onkey(stage, KeyRelease{Keys.mouse_left}(0, fake_win(hit_pos))) === nothing
+      @test isempty(picks)
+
+      # Clean single click picks the object
+      viewer.clicked = 100.0
+      @test onkey(stage, KeyRelease{Keys.mouse_left}(0, fake_win(hit_pos))) === handled
+      @test length(picks) == 1 && picks[1] !== nothing
+
+      # Double-click within 0.4s does NOT fire a second pick
+      viewer.clicked = 100.2
+      @test onkey(stage, KeyRelease{Keys.mouse_left}(0, fake_win(hit_pos))) === handled
+      @test length(picks) == 1
+
+      # Clean single click on empty background delivers nothing (deselects)
+      viewer.clicked = 102.0
+      @test onkey(stage, KeyRelease{Keys.mouse_left}(0, fake_win((4px, 4px)))) === handled
+      @test length(picks) == 2 && picks[2] === nothing
+
+      # Full UI.jl Window click dispatch bubbles KeyRelease from STLViewer -> Arch3DStage cleanly!
+      empty!(picks)
+      stage.last_click_t = 0.0
+      viewer.clicked = 0.0
+      w3d.mouse = typeof(w3d.mouse)(hit_pos[1], hit_pos[2])
+      w3d.keys |= Keys.mouse_left
+      onkey(w3d, KeyPress{Keys.mouse_left}(0, w3d))
+      w3d.keys ⊻= Keys.mouse_left
+      onkey(w3d, KeyRelease{Keys.mouse_left}(0, w3d))
+      @test length(picks) == 1 && picks[1] !== nothing
+    end
+
+    @testset "Live Properties Inspector: all object kinds, edits, delete, Esc, and Skia render" begin
+      rich_src = """
+      plan "Inspector Studio" {
+        room id=living at (0, 0) size 4600x4000 label "Living"
+        room id=kitchen right-of living size 3200x2200 label "Kitchen"
+        walls from rooms exterior 200 partition 100
+        wall id=w_part partition thickness 120 height 2800 status existing { (1000, 1000) (2000, 1000) }
+        door on living.bottom at center width 900 swing inward
+        opening between living and kitchen at center width 1400
+        window on living.top at center width 1800
+        furniture sofa in living anchor left flush size 900x2000 rotate 270
+        furniture sink in kitchen anchor top flush size 600x500
+      }
+      """
+      v = ArchView()
+      commits = String[]
+      v.on_commit_source = s -> push!(commits, s)
+      set_source!(v, rich_src; immediate=true, from_disk=true)
+      @test wait_for!(() -> !v.compiling && v.result !== nothing && v.result.ok, v)
+
+      apply_and_compile!(prop, val) = begin
+        ver = v.result_version
+        act!(v, (:prop, prop, val))
+        @test wait_for!(() -> !v.compiling && v.result_version > ver && v.result !== nothing && v.result.ok, v)
+      end
+
+      # 1. Selecting an object on 2D canvas opens :properties; clicking empty space closes it
+      v.canvas.last_box = (0.0, 0.0, 800.0, 600.0)
+      sofa0 = only(filter(f -> f.category == "sofa", v.result.furniture))
+      sx, sy = plan_to_screen(v.canvas, sofa0.x + sofa0.w / 2.0, sofa0.y + sofa0.h / 2.0)
+      @test pointer_down!(v.canvas, sx, sy; now=10.0) === :select
+      pointer_up!(v.canvas)
+      @test v.canvas.selected_kind === :furniture && v.canvas.selected_id == sofa0.id
+      @test v.drawer === :properties && has_selection(v)
+
+      # Escape clears selection and closes :properties
+      @test onkey(v, KeyPress{Keys.escape}(0, nothing)) === handled
+      @test v.drawer === :none && !has_selection(v)
+
+      # Clicking empty canvas background when selected closes :properties
+      select_object!(v, :furniture, sofa0.id)
+      @test v.drawer === :properties
+      ex, ey = plan_to_screen(v.canvas, -10000.0, -10000.0)
+      pointer_down!(v.canvas, ex, ey; now=12.0)
+      pointer_up!(v.canvas)
+      @test v.drawer === :none && !has_selection(v)
+
+      # 2. Window edits: width, sill, head, opening_kind, hinge
+      win0 = only(filter(o -> o.kind == "window", v.result.openings))
+      select_object!(v, :window, win0.id)
+      @test find_selected_object(v.result, :window, win0.id) !== nothing
+      apply_and_compile!(:width, 2000)
+      @test only(filter(o -> o.kind == "window", v.result.openings)).width == 2000.0
+      apply_and_compile!(:sill, 1000)
+      @test only(filter(o -> o.kind == "window", v.result.openings)).sill == 1000.0
+      apply_and_compile!(:head, 2200)
+      @test only(filter(o -> o.kind == "window", v.result.openings)).head == 2200.0
+      apply_and_compile!(:opening_kind, "casement")
+      @test only(filter(o -> o.kind == "window", v.result.openings)).opening_kind == "casement"
+      apply_and_compile!(:hinge, "right")
+      @test only(filter(o -> o.kind == "window", v.result.openings)).hinge == "right"
+
+      # Offscreen Skia render with :properties drawer open on a selected window!
+      mktempdir() do dir
+        p_win = joinpath(dir, "inspector_window.png")
+        save_scene(p_win, Box(width(900px), height(560px), v), (900px, 560px))
+        @test isfile(p_win) && filesize(p_win) > 500
+      end
+
+      # 3. Door edits: width, head, swing, hinge, opening_kind, slide
+      door0 = only(filter(o -> o.kind == "door", v.result.openings))
+      select_object!(v, :door, door0.id)
+      apply_and_compile!(:width, 1000)
+      @test only(filter(o -> o.kind == "door", v.result.openings)).width == 1000.0
+      apply_and_compile!(:swing, "outward")
+      @test only(filter(o -> o.kind == "door", v.result.openings)).swing == "outward"
+      apply_and_compile!(:hinge, "right")
+      @test only(filter(o -> o.kind == "door", v.result.openings)).hinge == "right"
+      apply_and_compile!(:opening_kind, "pocket")
+      d_after = only(filter(o -> o.kind == "door", v.result.openings))
+      @test d_after.opening_kind == "pocket"
+      apply_and_compile!(:slide, "left")
+      @test only(filter(o -> o.kind == "door", v.result.openings)).slide == "left"
+
+      # 4. Opening edits: width, head
+      op0 = only(filter(o -> o.kind == "opening", v.result.openings))
+      select_object!(v, :opening, op0.id)
+      apply_and_compile!(:width, 1600)
+      @test only(filter(o -> o.kind == "opening", v.result.openings)).width == 1600.0
+      apply_and_compile!(:head, 2300)
+      @test only(filter(o -> o.kind == "opening", v.result.openings)).head == 2300.0
+
+      # 5. Room edits: label, width, depth
+      select_object!(v, :room, "living")
+      apply_and_compile!(:label, "Lounge")
+      @test only(filter(r -> r.id == "living", v.result.rooms)).label == "Lounge"
+      apply_and_compile!(:width, 5000)
+      @test only(filter(r -> r.id == "living", v.result.rooms)).w == 5000.0
+      apply_and_compile!(:depth, 4200)
+      @test only(filter(r -> r.id == "living", v.result.rooms)).h == 4200.0
+
+      # 6. Furniture edits: width, depth, rotate, anchor, flush, mirror
+      sofa1 = only(filter(f -> f.category == "sofa", v.result.furniture))
+      select_object!(v, :furniture, sofa1.id)
+      apply_and_compile!(:width, 1000)
+      @test only(filter(f -> f.category == "sofa", v.result.furniture)).w == 1000.0
+      apply_and_compile!(:depth, 2200)
+      @test only(filter(f -> f.category == "sofa", v.result.furniture)).h == 2200.0
+      apply_and_compile!(:rotate, 90)
+      @test only(filter(f -> f.category == "sofa", v.result.furniture)).rotate == 90.0
+      apply_and_compile!(:rotate, 0)
+      @test only(filter(f -> f.category == "sofa", v.result.furniture)).rotate == 0.0
+      apply_and_compile!(:anchor, "top-left")
+      @test only(filter(f -> f.category == "sofa", v.result.furniture)).anchor == "top-left"
+      apply_and_compile!(:flush, false)
+      @test !only(filter(f -> f.category == "sofa", v.result.furniture)).flush
+      apply_and_compile!(:flush, true)
+      @test only(filter(f -> f.category == "sofa", v.result.furniture)).flush
+      apply_and_compile!(:mirror, true)
+      @test only(filter(f -> f.category == "sofa", v.result.furniture)).mirror
+
+      # Offscreen Skia render with :properties drawer open on a selected furniture item!
+      mktempdir() do dir
+        p_furn = joinpath(dir, "inspector_furniture.png")
+        save_scene(p_furn, Box(width(900px), height(560px), v), (900px, 560px))
+        @test isfile(p_furn) && filesize(p_furn) > 500
+      end
+
+      # 7. Wall edits: derived wall (:exterior, :partition) + explicit wall (:thickness, :height, :status)
+      ext_w = only(filter(w -> w.from_rooms && w.category == "exterior", v.result.walls))
+      select_object!(v, :wall, ext_w.id)
+      apply_and_compile!(:exterior, 240)
+      @test only(filter(w -> w.id == ext_w.id, v.result.walls)).exterior_thickness == 240.0
+      apply_and_compile!(:partition, 120)
+      @test only(filter(w -> w.id == ext_w.id, v.result.walls)).partition_thickness == 120.0
+
+      select_object!(v, :wall, "w_part")
+      apply_and_compile!(:thickness, 150)
+      @test only(filter(w -> w.id == "w_part", v.result.walls)).thickness == 150.0
+      apply_and_compile!(:height, 2600)
+      @test only(filter(w -> w.id == "w_part", v.result.walls)).height == 2600.0
+      apply_and_compile!(:status, "new")
+      @test only(filter(w -> w.id == "w_part", v.result.walls)).status == "new"
+
+      # 8. Delete removes statement, clears selection, and closes :properties drawer
+      sink1 = only(filter(f -> f.category == "sink", v.result.furniture))
+      select_object!(v, :furniture, sink1.id)
+      apply_and_compile!(:delete, nothing)
+      @test !has_selection(v)
+      @test v.drawer === :none
+      @test length(v.result.furniture) == 1
+      @test only(v.result.furniture).category == "sofa"
+      @test !isempty(commits)
+
+      # 9. Editing a property while in 3D mode recompiles 3D GLB automatically via tick!
+      set_mode!(v, :plan3d)
+      @test wait_for!(() -> !v.glb_loading && v.glb_data !== nothing && !isempty(v.glb_bytes), v; timeout=15.0)
+      old_glb_hash = v.glb_hash
+      win_3d = only(filter(o -> o.kind == "window", v.result.openings))
+      select_object!(v, :window, win_3d.id)
+      act!(v, (:prop, :width, 1600))
+      @test wait_for!(() -> !v.compiling && !v.glb_loading && v.glb_hash != old_glb_hash && v.glb_data !== nothing, v; timeout=15.0)
+      @test only(filter(o -> o.kind == "window", v.result.openings)).width == 1600.0
+    end
+
+    @testset "Review regression guards: stale/errored edits, PropField blur/keys, stale selection, 3D allowlist" begin
+      # 1. Non-pickable 3D box kinds are ignored by pick_box3d
+      non_pickable = Box3D[
+        Box3D(kind="column", id="col_1", min=(0.0, 0.0, 0.0), max=(1.0, 1.0, 3.0)),
+        Box3D(kind="stair", id="stair_1", min=(0.0, 0.0, 0.0), max=(1.0, 1.0, 3.0)),
+        Box3D(kind="outdoor", id="patio_1", min=(0.0, 0.0, 0.0), max=(1.0, 1.0, 3.0)),
+        Box3D(kind="fence", id="fence_1", min=(0.0, 0.0, 0.0), max=(1.0, 1.0, 3.0)),
+        Box3D(kind="slab", id="slab_1", min=(0.0, 0.0, 0.0), max=(1.0, 1.0, 3.0)),
+        Box3D(kind="roof", id="roof_1", min=(0.0, 0.0, 0.0), max=(1.0, 1.0, 3.0)),
+      ]
+      @test pick_box3d(non_pickable, (0.5, 0.5, 1.0)) === nothing
+      # Pickable room still wins even when overlapping non-pickable boxes
+      push!(non_pickable, Box3D(kind="room", id="living", min=(0.0, 0.0, 0.0), max=(2.0, 2.0, 3.0)))
+      @test pick_box3d(non_pickable, (0.5, 0.5, 1.0)) == (:room, "living")
+
+      # 2. 3D triple-click safety & stale-depth non-deselect on Arch3DStage
+      v_stage = STLViewer(path="t.glb", fill=true, foot=false)
+      stage_picks = Any[]
+      stage = Arch3DStage(viewer=v_stage, of=(glb_data=nothing,), on_pick=h -> push!(stage_picks, h))
+      fake_win3(pos) = (mouse = pos,)
+      # Stale/unrendered depth buffer (picture.of is nothing) must NOT deselect on miss
+      v_stage.clicked = 10.0
+      @test onkey(stage, KeyRelease{Keys.mouse_left}(0, fake_win3((10px, 10px)))) === handled
+      @test isempty(stage_picks)
+      # Double-click and triple-click within DOUBLE_CLICK_3D_SEC both suppressed
+      v_stage.clicked = 10.2
+      @test onkey(stage, KeyRelease{Keys.mouse_left}(0, fake_win3((10px, 10px)))) === handled
+      @test stage.last_click_t == 10.2
+      v_stage.clicked = 10.4
+      @test onkey(stage, KeyRelease{Keys.mouse_left}(0, fake_win3((10px, 10px)))) === handled
+      @test stage.last_click_t == 10.4
+      @test isempty(stage_picks)
+
+      # 3. apply_inspector_edit! safely no-ops when v.result is errored or source_hash is stale
+      v = ArchView()
+      commits = String[]
+      v.on_commit_source = s -> push!(commits, s)
+      set_source!(v, TEST_PLAN; immediate=true, from_disk=true)
+      @test wait_for!(() -> !v.compiling && v.result !== nothing && v.result.ok, v)
+      win = only(filter(o -> o.kind == "window", v.result.openings))
+      select_object!(v, :window, win.id)
+      @test describe(v) !== nothing
+
+      # Stale source_hash (source mutated locally without recompiling yet) -> no-op
+      v.source = v.source * "\n"
+      src_stale = v.source
+      empty!(commits)
+      apply_inspector_edit!(v, :width, 2200)
+      @test v.source == src_stale
+      @test isempty(commits)
+
+      # Errored v.result with valid v.last_good -> must NOT fall back to v.last_good for byte-span edits
+      ver_err = v.result_version
+      set_source!(v, BROKEN_PLAN; immediate=true)
+      @test wait_for!(() -> !v.compiling && v.result_version > ver_err && v.result !== nothing && !v.result.ok, v)
+      @test v.last_good !== nothing && v.last_good.ok
+      @test has_selection(v)
+      @test describe(v) !== nothing  # renders syntax-error notice cleanly
+      broken_src = v.source
+      empty!(commits)
+      apply_inspector_edit!(v, :width, 2200)
+      @test v.source == broken_src
+      @test isempty(commits)
+
+      # Restore valid plan & test from_rooms vs explicit wall Delete label
+      ver_ok = v.result_version
+      set_source!(v, TEST_PLAN; immediate=true, from_disk=true)
+      @test wait_for!(() -> !v.compiling && v.result_version > ver_ok && v.result !== nothing && v.result.ok, v)
+      ext_wall = only(filter(w -> w.from_rooms && w.category == "exterior", v.result.walls))
+      select_object!(v, :wall, ext_wall.id)
+      @test describe(v) !== nothing
+      del_btn = v.parts[(:pbtn, ((:wall, ext_wall.id), :delete))]
+      @test del_btn isa PropButton && del_btn.words == "Delete All Walls"
+
+      # 4. Numeric PropField no-op commit does NOT mutate source or fire on_commit
+      field_commits = Any[]
+      pf_noop = PropField(prop=:width, value_text="1500", numeric=true, on_commit=a -> push!(field_commits, a))
+      pf_noop.input.text = "1500"
+      commit_prop_field!(pf_noop)
+      @test isempty(field_commits)
+      pf_noop.input.text = "1.5m"
+      commit_prop_field!(pf_noop)
+      @test isempty(field_commits) && pf_noop.input.text == "1500"
+      pf_noop.input.text = "not-a-number"
+      commit_prop_field!(pf_noop)
+      @test isempty(field_commits) && pf_noop.input.text == "1500"
+      pf_noop.input.text = "1800"
+      commit_prop_field!(pf_noop)
+      @test field_commits == [(:prop, :width, 1800.0)]
+
+      # 5. PropField onblur commit, Escape cancel, Enter single-commit, key swallow, ⌘S commit, PropButton blur
+      win_ok = only(filter(o -> o.kind == "window", v.result.openings))
+      select_object!(v, :window, win_ok.id)
+      w_ui = Window(v, size=(900px, 560px))
+      frame(w_ui)
+      wf = v.parts[(:pfield, ((:window, win_ok.id), :width))]::PropField
+      @test wf.input.parent === wf
+
+      # Escape cancels draft and moving focus to host does NOT commit
+      empty!(commits)
+      src_before = v.source
+      focus(wf.input)
+      wf.input.text = "2400"
+      @test onkey(wf, KeyPress{Keys.escape}(0, w_ui)) === handled
+      @test w_ui.focus === v
+      @test wf.input.text == "1500"
+      @test v.source == src_before && isempty(commits)
+
+      # Unhandled keys (e.g. Backspace / letter) are swallowed by PropField; Tab returns nothing
+      focus(wf.input)
+      @test onkey(wf, KeyPress{Keys.backspace}(0, w_ui)) === handled
+      @test onkey(wf, KeyPress{Keys.a}(0, w_ui)) === handled
+      @test onkey(wf, KeyPress{Keys.tab}(0, w_ui)) === nothing
+
+      # PropButton click cancels stale draft in focused PropField and shifts focus to host
+      wf.input.text = "2999"
+      inc_btn = v.parts[(:pbtn, ((:window, win_ok.id), :width, :inc))]::PropButton
+      @test onkey(inc_btn, KeyPress{Keys.mouse_left}(0, w_ui)) === handled
+      @test w_ui.focus === v
+      @test wf.input.text == "1500"
+      @test v.source == src_before && isempty(commits)
+
+      # Real Window focus change triggers UI.jl onblur -> commits edited PropField!
+      focus(wf.input)
+      wf.input.text = "1700"
+      ver_blur = v.result_version
+      focus(v)
+      @test wait_for!(() -> !v.compiling && v.result_version > ver_blur && v.result !== nothing && v.result.ok, v)
+      @test only(filter(o -> o.kind == "window", v.result.openings)).width == 1700.0
+      @test length(commits) == 1
+
+      # Enter commits once and blurring to host does not double-commit
+      frame(w_ui)
+      @test wf.value_text == "1700"
+      focus(wf.input)
+      wf.input.text = "1900"
+      ver_ent = v.result_version
+      @test onkey(wf, KeyPress{Keys.enter}(0, w_ui)) === handled
+      @test w_ui.focus === v
+      @test wait_for!(() -> !v.compiling && v.result_version > ver_ent && v.result !== nothing && v.result.ok, v)
+      @test only(filter(o -> o.kind == "window", v.result.openings)).width == 1900.0
+      @test length(commits) == 2
+
+      # ⌘S commits pending PropField draft and bubbles (returns nothing) so ArchView can save updated source
+      frame(w_ui)
+      focus(wf.input)
+      wf.input.text = "2100"
+      w_ui.keys |= Keys.cmd
+      ver_save = v.result_version
+      @test onkey(wf, KeyPress{Keys.s}(0, w_ui)) === nothing
+      w_ui.keys ⊻= Keys.cmd
+      @test occursin("width 2100", v.source)
+      @test length(commits) == 3
+      @test wait_for!(() -> !v.compiling && v.result_version > ver_save && v.result !== nothing && v.result.ok, v)
+      # Subsequent blur without editing does NOT double-commit
+      focus(v)
+      @test length(commits) == 3
+
+      # 6. Stale selection is automatically cleared when selected object disappears on recompile
+      select_object!(v, :room, "bath")
+      @test has_selection(v) && v.drawer === :properties
+      no_bath_src = """
+      plan "Only Living" {
+        room id=living at (0, 0) size 4500x3800 label "Living"
+        walls from rooms exterior 200 partition 100
+      }
+      """
+      ver_rm = v.result_version
+      set_source!(v, no_bath_src; immediate=true)
+      @test wait_for!(() -> !v.compiling && v.result_version > ver_rm && v.result !== nothing && v.result.ok, v)
+      @test !has_selection(v)
+      @test v.drawer === :none
+
+      # 7. Stale selection is automatically cleared when source becomes empty
+      select_object!(v, :room, "living")
+      @test has_selection(v) && v.drawer === :properties
+      set_source!(v, "   "; immediate=true)
+      @test !has_selection(v)
+      @test v.drawer === :none
     end
   end
 finally

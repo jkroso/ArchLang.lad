@@ -5,7 +5,7 @@
 @use Skia
 @use SHA: sha256
 @use Colors: @colorant_str, RGBA
-@use "./model" RoomInfo WallInfo OpeningInfo PlanResult
+@use "./model" RoomInfo WallInfo OpeningInfo FurnitureInfo PlanResult
 @use "./source_edit" can_resize_room rewrite_room_dimension snap_mm format_dim
 @use "./host" palette surface_back sans_font rasterize_svg forget_svg!
 
@@ -66,7 +66,7 @@ end
   fit::Bool = true
   last_box::NTuple{4,Float64} = (0.0, 0.0, 0.0, 0.0)
   selected_id::String = ""
-  selected_kind::Symbol = :none
+  selected_kind::Union{Nothing,Symbol} = nothing
   hover_item::Any = nothing
   hover_handle::Union{Nothing,RoomHandle} = nothing
   mouse_screen::NTuple{2,Float64} = (0.0, 0.0)
@@ -230,7 +230,7 @@ room_handles(room::RoomInfo, source::AbstractString) =
   can_resize_room(source, room) ? room_handles(room) : RoomHandle[]
 
 selected_room(c::ArchCanvas) = begin
-  (c.result === nothing || isempty(c.selected_id)) && return nothing
+  (c.result === nothing || c.selected_kind !== :room || isempty(c.selected_id)) && return nothing
   for r in c.result.rooms
     r.id == c.selected_id && return r
   end
@@ -287,14 +287,24 @@ wall_screen_dist(c::ArchCanvas, wall::WallInfo, sx::Float64, sy::Float64) = begi
   best
 end
 
-"Hit-test openings (highest priority), then rooms (smallest area first), then walls."
+opening_kind_symbol(o::OpeningInfo) = begin
+  k = lowercase(strip(o.kind))
+  k == "window" ? :window : k == "door" ? :door : :opening
+end
+
+humanize_name(s::AbstractString) = begin
+  t = strip(replace(String(s), '_' => ' ', '-' => ' '))
+  isempty(t) ? "" : uppercasefirst(t)
+end
+
+"Hit-test openings (highest priority), then furniture, then rooms (smallest area first), then walls."
 hit_element(c::ArchCanvas, sx::Real, sy::Real) = begin
   res = c.result
   res === nothing && return nothing
   fx, fy = Float64(sx), Float64(sy)
   s, _, _ = canvas_transform(c)
 
-  # 1. Openings first
+  # 1. Openings first (doors, windows, openings)
   best_open = nothing
   best_open_d = OPENING_HIT_PX
   for o in res.openings
@@ -305,10 +315,24 @@ hit_element(c::ArchCanvas, sx::Real, sy::Real) = begin
       best_open = o
     end
   end
-  best_open !== nothing && return (:opening, best_open)
+  best_open !== nothing && return (opening_kind_symbol(best_open), best_open)
 
-  # 2. Rooms (smallest area wins for nested rooms)
+  # 2. Furniture (smallest area wins when overlapping)
   px_mm, py_mm = screen_to_plan(c, fx, fy)
+  best_furn = nothing
+  best_furn_area = Inf
+  for f in res.furniture
+    if f.x <= px_mm <= f.x + f.w && f.y <= py_mm <= f.y + f.h
+      area = f.w * f.h
+      if area < best_furn_area
+        best_furn_area = area
+        best_furn = f
+      end
+    end
+  end
+  best_furn !== nothing && return (:furniture, best_furn)
+
+  # 3. Rooms (smallest area wins for nested rooms)
   best_room = nothing
   best_area = Inf
   for r in res.rooms
@@ -322,7 +346,7 @@ hit_element(c::ArchCanvas, sx::Real, sy::Real) = begin
   end
   best_room !== nothing && return (:room, best_room)
 
-  # 3. Walls
+  # 4. Walls
   best_wall = nothing
   best_wall_d = Inf
   for w in res.walls
@@ -350,9 +374,12 @@ hover_badge_text(kind::Symbol, elem) = begin
     name = isempty(elem.label) ? elem.id : elem.label
     area = round(elem.area_m2; digits=1)
     "$(name) · $(format_dim_human(elem.w)) × $(format_dim_human(elem.h)) · $(area) m²"
-  elseif kind === :opening
-    lbl = uppercasefirst(isempty(elem.kind) ? "opening" : elem.kind)
+  elseif kind in (:window, :door, :opening)
+    lbl = uppercasefirst(isempty(elem.kind) ? String(kind) : elem.kind)
     "$(lbl) · $(format_dim_human(elem.width))"
+  elseif kind === :furniture
+    lbl = humanize_name(isempty(elem.category) ? elem.id : elem.category)
+    "$(lbl) · $(format_dim_human(elem.w)) × $(format_dim_human(elem.h))"
   elseif kind === :wall
     cat = uppercasefirst(isempty(elem.category) ? "wall" : elem.category)
     "$(cat) wall · $(format_dim_human(elem.thickness))"
@@ -462,10 +489,8 @@ pointer_down!(c::ArchCanvas, sx::Real, sy::Real; now::Float64=time()) = begin
     c.last_click = (now, fx, fy)
     return :select
   end
-  c.selected_kind = :none
-  c.selected_id = ""
   c.last_click = (now, fx, fy)
-  c.panning = (fx, fy, c.fit ? 0.0 : c.pan_x, c.fit ? 0.0 : c.pan_y)
+  c.panning = (fx, fy, c.fit ? 0.0 : c.pan_x, c.fit ? 0.0 : c.pan_y, 0.0)
   :pan
 end
 
@@ -485,10 +510,15 @@ pointer_move!(c::ArchCanvas, sx::Real, sy::Real; left_held::Bool=false, fine::Bo
       c.panning = nothing
       return true
     end
-    x0, y0, px0, py0 = c.panning
-    c.pan_x = px0 + (fx - x0)
-    c.pan_y = py0 + (fy - y0)
-    c.fit = false
+    x0, y0, px0, py0, max_d = c.panning
+    dist = hypot(fx - x0, fy - y0)
+    new_max = max(max_d, dist)
+    c.panning = (x0, y0, px0, py0, new_max)
+    if new_max >= 4.0
+      c.pan_x = px0 + (fx - x0)
+      c.pan_y = py0 + (fy - y0)
+      c.fit = false
+    end
     return true
   end
   c.hover_handle = hit_handle(c, fx, fy)
@@ -497,7 +527,13 @@ pointer_move!(c::ArchCanvas, sx::Real, sy::Real; left_held::Bool=false, fine::Bo
 end
 
 pointer_up!(c::ArchCanvas; fine::Bool=false) = begin
+  pan = c.panning
   c.panning = nothing
+  if pan !== nothing && pan[5] < 4.0
+    c.selected_kind = nothing
+    c.selected_id = ""
+    c.on_select !== nothing && c.on_select(nothing, nothing)
+  end
   finish_drag!(c; fine=fine)
 end
 
@@ -614,15 +650,22 @@ draw_element_overlay(ctx, c::ArchCanvas, kind::Symbol, elem; selected::Bool=fals
                     fill=RGBA(acc, selected ? 0.08 : 0.12),
                     stroke=RGBA(acc, selected ? 0.95 : 0.65),
                     wide=selected ? 2.0 : 1.5)
-  elseif kind === :opening
+  elseif kind === :furniture
+    x1, y1 = plan_to_screen(c, elem.x, elem.y)
+    x2, y2 = plan_to_screen(c, elem.x + elem.w, elem.y + elem.h)
+    draw_round_rect(ctx, x1, y1, x2 - x1, y2 - y1, 3.0;
+                    fill=RGBA(acc, selected ? 0.18 : 0.12),
+                    stroke=RGBA(acc, selected ? 0.95 : 0.70),
+                    wide=selected ? 2.2 : 1.5)
+  elseif kind in (:window, :door, :opening)
     ox, oy = plan_to_screen(c, elem.x, elem.y)
-    draw_circle(ctx, ox, oy, selected ? 8.0 : 7.0;
+    draw_circle(ctx, ox, oy, selected ? 9.0 : 7.0;
                 fill=RGBA(acc, selected ? 0.25 : 0.18),
                 stroke=RGBA(acc, selected ? 0.95 : 0.75),
-                wide=selected ? 2.0 : 1.5)
+                wide=selected ? 2.2 : 1.5)
   elseif kind === :wall
     pts = [plan_to_screen(c, p[1], p[2]) for p in elem.points]
-    draw_polyline(ctx, pts, RGBA(acc, selected ? 0.9 : 0.65), selected ? 3.5 : 2.5; closed=elem.closed)
+    draw_polyline(ctx, pts, RGBA(acc, selected ? 0.95 : 0.65), selected ? 3.5 : 2.5; closed=elem.closed)
   end
 end
 
@@ -680,7 +723,7 @@ draw(ctx, size, ui::ConcreteRect, c::ArchCanvas) = begin
     end
 
     # Selection highlight + resize handles
-    if !isempty(c.selected_id)
+    if c.selected_kind !== nothing && !isempty(c.selected_id)
       if c.selected_kind === :room
         rm = selected_room(c)
         if rm !== nothing
@@ -695,9 +738,13 @@ draw(ctx, size, ui::ConcreteRect, c::ArchCanvas) = begin
                         wide=1.75)
           end
         end
-      elseif c.selected_kind === :opening
+      elseif c.selected_kind in (:window, :door, :opening)
         for o in res.openings
-          o.id == c.selected_id && (draw_element_overlay(ctx, c, :opening, o; selected=true); break)
+          o.id == c.selected_id && (draw_element_overlay(ctx, c, c.selected_kind, o; selected=true); break)
+        end
+      elseif c.selected_kind === :furniture
+        for f in res.furniture
+          f.id == c.selected_id && (draw_element_overlay(ctx, c, :furniture, f; selected=true); break)
         end
       elseif c.selected_kind === :wall
         for w in res.walls

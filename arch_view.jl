@@ -3,14 +3,16 @@
 @use "github.com/jkroso/UI.jl" Box Stack Column Row Scroll Text Icon SemanticUI GrowType Alignment WrapMode width height padding background border radius shadow px describe handled window_of ishovered cursor redraw_in! reuse! click_starts! click_ends! STLViewer show!
 @use SHA: sha256
 @use Colors: @colorant_str, RGBA
-@use "./model" RoomInfo LintIssue PlanResult
-@use "./engine" compile_sync export_file_sync request_compile! request_glb! install_deps_async! deps_installed find_js_runtime
+@use "./model" RoomInfo LintIssue GlbData PlanResult
+@use "./engine" compile_sync export_file_sync request_compile! request_glb_data! install_deps_async! deps_installed find_js_runtime
 @use "./canvas" ArchCanvas fit_view! set_canvas_result! format_dim_human
+@use "./pick3d" Arch3DStage
+@use "./inspector" INSPECTOR_W find_selected_object apply_property_edit build_properties_drawer
 @use "./host" palette dark_theme surface_back sans_font ui_label host_editor notify_news! notify_toast! choose_save_path save_host_page! toggle_fullscreen! export_png_fallback
 
 const COMPILE_DEBOUNCE_SEC = 0.15
 const EXPORT_FORMATS = ((:svg, "SVG Vector"), (:dxf, "DXF CAD"), (:pdf, "PDF Drawing"), (:png, "PNG Image"), (:glb, "GLB 3D Model"))
-const DRAWER_W = 264px
+const DRAWER_W = INSPECTOR_W
 const TOOLBAR_H = 36px
 const BLOCK_ROUND = 8px
 const GROW = GrowType.Grow
@@ -49,8 +51,10 @@ source_hash_hex(s::AbstractString) = bytes2hex(sha256(String(s)))
   last_export::Any = nothing
   canvas::ArchCanvas = ArchCanvas()
   viewer3d::Any = nothing
+  stage3d::Any = nothing
   glb_hash::String = ""
   glb_requested_hash::String = ""
+  glb_data::Union{Nothing,GlbData} = nothing
   glb_bytes::Union{Nothing,Vector{UInt8}} = nothing
   glb_loading::Bool = false
   glb_error::String = ""
@@ -64,6 +68,7 @@ source_hash_hex(s::AbstractString) = bytes2hex(sha256(String(s)))
   on_jump_line::Any = nothing
   parts::Dict{Any,Any} = Dict{Any,Any}()
   wired::Bool = false
+  preview_dirty::Bool = false
 end
 
 @def mutable struct ArchButton <: SemanticUI
@@ -95,12 +100,33 @@ part!(make, v::ArchView, key) = begin
   node
 end
 
+has_selection(v::ArchView) =
+  v.canvas.selected_kind !== nothing && v.canvas.selected_kind !== :none && !isempty(v.canvas.selected_id)
+
+select_object!(v::ArchView, kind::Union{Nothing,Symbol}, id::AbstractString="") = begin
+  if kind === nothing || kind === :none || isempty(id)
+    v.canvas.selected_kind = nothing
+    v.canvas.selected_id = ""
+    v.drawer === :properties && (v.drawer = :none)
+  else
+    v.canvas.selected_kind = kind
+    v.canvas.selected_id = String(id)
+    v.drawer = :properties
+  end
+  v
+end
+
 wire_canvas!(v::ArchView) = begin
   c = v.canvas
   c.block_mode = v.block_mode
   c.full = v.full
   v.wired && return v
   setfield!(c, :parent, v)
+  c.on_select = (kind, elem) -> begin
+    v.export_open = false
+    select_object!(v, kind, elem === nothing ? "" : elem.id)
+    nothing
+  end
   c.on_jump_source = line -> jump_to_line!(v, line)
   c.on_drag_preview = new_src -> apply_canvas_source!(v, new_src; commit=false)
   c.on_drag_commit = new_src -> apply_canvas_source!(v, new_src; commit=true)
@@ -152,11 +178,13 @@ dispatch_compile!(v::ArchView) = begin
     v.result = nothing
     v.last_good = nothing
     v.error_msg = ""
+    v.glb_data = nothing
     v.glb_bytes = nothing
     v.glb_hash = ""
     v.glb_requested_hash = ""
     v.glb_error = ""
     v.glb_loading = false
+    select_object!(v, nothing, "")
     set_canvas_result!(v.canvas, nothing; stale=false)
     return v
   end
@@ -182,9 +210,9 @@ dispatch_glb!(v::ArchView, h::String) = begin
   v.glb_loading = true
   v.glb_requested_hash = h
   v.glb_error = ""
-  request_glb!(objectid(v), src; roof=roof) do bytes, err
+  request_glb_data!(objectid(v), src; roof=roof) do gdata, err
     lock(v.pending_lock) do
-      v.pending_glb[] = (h, bytes, err)
+      v.pending_glb[] = (h, gdata, err)
     end
   end
   v
@@ -195,12 +223,49 @@ ensure_viewer3d!(v::ArchView) = begin
   if v.viewer3d === nothing
     p = isempty(v.path) ? "plan.glb" : v.path
     v.viewer3d = STLViewer(path=p, fill=fill_mode, foot=false)
-    setfield!(v.viewer3d, :parent, v)
+    setfield!(v.viewer3d, :parent, v.stage3d === nothing ? v : v.stage3d)
   else
     v.viewer3d.fill = fill_mode
   end
   fill_mode || (v.viewer3d.height = max(120px, v.tall - TOOLBAR_H))
   v.viewer3d
+end
+
+ensure_stage3d!(v::ArchView) = begin
+  viewer = ensure_viewer3d!(v)
+  if v.stage3d === nothing
+    stage = Arch3DStage(viewer=viewer, of=v)
+    stage.on_pick = hit -> begin
+      v.export_open = false
+      if hit === nothing
+        select_object!(v, nothing, "")
+      else
+        select_object!(v, hit[1], hit[2])
+      end
+      nothing
+    end
+    setfield!(stage, :parent, v)
+    setfield!(viewer, :parent, stage)
+    v.stage3d = stage
+  else
+    v.stage3d.viewer = viewer
+    v.stage3d.of = v
+    setfield!(viewer, :parent, v.stage3d)
+  end
+  v.stage3d
+end
+
+apply_inspector_edit!(v::ArchView, prop::Symbol, val) = begin
+  res = v.result
+  (res !== nothing && res.ok && res.source_hash == source_hash_hex(v.source)) || return v
+  kind = v.canvas.selected_kind
+  id = v.canvas.selected_id
+  (kind === nothing || kind === :none || isempty(id)) && return v
+  new_src = apply_property_edit(v.source, res, kind, id, prop, val)
+  (new_src === nothing || new_src == v.source) && return v
+  prop === :delete && select_object!(v, nothing, "")
+  apply_canvas_source!(v, new_src; commit=true)
+  v
 end
 
 apply_canvas_source!(v::ArchView, new_src::AbstractString; commit::Bool=false) = begin
@@ -211,10 +276,14 @@ apply_canvas_source!(v::ArchView, new_src::AbstractString; commit::Bool=false) =
   v.canvas.source = s
   if changed
     v.pending_compile_at = 0.0
+    v.preview_dirty = !commit
     dispatch_compile!(v)
   end
-  if commit && v.on_commit_source !== nothing
+  if commit && (changed || v.preview_dirty) && v.on_commit_source !== nothing
+    v.preview_dirty = false
     v.on_commit_source(s)
+  elseif commit
+    v.preview_dirty = false
   end
   v
 end
@@ -224,6 +293,7 @@ set_source!(v::ArchView, src::AbstractString; immediate::Bool=false, from_disk::
   s = String(src)
   v.source = s
   v.canvas.source = s
+  v.preview_dirty = false
   if from_disk
     v.saved_source = s
     v.dirty = false
@@ -350,6 +420,9 @@ tick!(v::ArchView, e=nothing) = begin
       if res !== nothing && res.ok
         v.last_good = res
         v.error_msg = ""
+        if has_selection(v) && find_selected_object(res, v.canvas.selected_kind, v.canvas.selected_id) === nothing
+          select_object!(v, nothing, "")
+        end
         set_canvas_result!(v.canvas, res; stale=false)
       else
         err_diag = res === nothing ? nothing : findfirst(d -> d.severity === :error, res.diagnostics)
@@ -369,13 +442,16 @@ tick!(v::ArchView, e=nothing) = begin
     x
   end
   if got_glb !== nothing
-    g_key, bytes, err = got_glb
+    g_key, payload, err = got_glb
     if isempty(strip(v.source))
       v.glb_loading = false
     elseif g_key == glb_key(v)
       v.glb_loading = false
-      if bytes isa Vector{UInt8} && !isempty(bytes)
+      gdata = payload isa GlbData ? payload : nothing
+      bytes = payload isa GlbData ? payload.bytes : payload isa Vector{UInt8} ? payload : UInt8[]
+      if !isempty(bytes)
         v.glb_hash = g_key
+        v.glb_data = gdata
         v.glb_bytes = bytes
         v.glb_error = ""
         viewer = ensure_viewer3d!(v)
@@ -478,6 +554,10 @@ act!(v::ArchView, action, w=nothing) = begin
     v.drawer = (v.drawer === :lint ? :none : :lint)
   elseif action === :toggle_rooms
     v.drawer = (v.drawer === :rooms ? :none : :rooms)
+  elseif action === :toggle_properties
+    v.drawer = (v.drawer === :properties ? :none : :properties)
+  elseif action === :close_properties
+    select_object!(v, nothing, "")
   elseif action === :toggle_full
     toggle_fullscreen!(v, !v.full)
     v.canvas.full = v.full
@@ -496,6 +576,10 @@ act!(v::ArchView, action, w=nothing) = begin
     isempty(strip(v.source)) || dispatch_glb!(v, glb_key(v))
   elseif action isa Tuple && action[1] === :mode
     set_mode!(v, action[2])
+  elseif action isa Tuple && action[1] === :jump_line
+    jump_to_line!(v, Int(action[2]))
+  elseif action isa Tuple && length(action) >= 2 && action[1] === :prop
+    apply_inspector_edit!(v, action[2]::Symbol, length(action) >= 3 ? action[3] : nothing)
   elseif action isa Tuple && action[1] === :export
     fmt = action[2]
     v.export_open = false
@@ -578,11 +662,16 @@ onkey(v::ArchView, ev::KeyPress{Keys.s}) = begin
   handled
 end
 
-# Dismiss open Export menu on Escape.
+# Dismiss open Export menu or Properties inspector on Escape.
 onkey(v::ArchView, ::KeyPress{Keys.escape}) = begin
-  v.export_open || return nothing
-  v.export_open = false
-  handled
+  if v.export_open
+    v.export_open = false
+    return handled
+  elseif v.drawer === :properties
+    select_object!(v, nothing, "")
+    return handled
+  end
+  nothing
 end
 
 # --- Toolbar, drawers, 3D pane & main describe -------------------------------------------
@@ -622,6 +711,9 @@ arch_toolbar(v::ArchView) = begin
   roof_btn = needs_3d(v) ? (
     arch_btn!(v, :roof, :toggle_roof; words="Roof", on=v.show_roof),
   ) : ()
+  props_btn = has_selection(v) ? (
+    arch_btn!(v, :props, :toggle_properties; words="Props", on=v.drawer === :properties),
+  ) : ()
   full_btn = v.block_mode ? (
     arch_btn!(v, :full, :toggle_full; icon=v.full ? "fullscreen-exit" : "arrows-fullscreen"),
   ) : ()
@@ -634,6 +726,7 @@ arch_toolbar(v::ArchView) = begin
       (isempty(summary) ? () : (ui_label(summary, 12px; color=pal.dim),))...,
       (v.compiling ? (ui_label("Compiling…", 11px; color=pal.faint),) : ())...,
       Box(width(grow=GROW)),
+      props_btn...,
       arch_btn!(v, :lint, :toggle_lint; words=lint_words, on=v.drawer === :lint, badge_color=lint_col),
       arch_btn!(v, :rooms, :toggle_rooms; words="Rooms", on=v.drawer === :rooms),
       Box(fixed_w(1px), height(16px), background(pal.line)),
@@ -660,8 +753,8 @@ view_3d_pane(v::ArchView) = begin
     return Column(width(grow=GROW), height(grow=GROW), justify=Alignment.Center, Alignment.Center, background(surface_back()),
       ui_label("Switch to 3D with a valid plan to preview.", 12px; color=pal.dim))
   end
-  viewer = ensure_viewer3d!(v)
-  isempty(v.glb_error) && return viewer
+  stage = ensure_stage3d!(v)
+  isempty(v.glb_error) && return stage
   warn_bg = dark_theme() ? RGBA(0.32, 0.24, 0.08, 0.9) : colorant"rgb(254,249,231)"
   warn_fg = dark_theme() ? colorant"rgb(251,191,36)" : colorant"rgb(146,64,14)"
   Column(width(grow=GROW), height(grow=GROW), Alignment.Start,
@@ -669,11 +762,17 @@ view_3d_pane(v::ArchView) = begin
         background(warn_bg), border(1px, :solid, pal.line)[:bottom],
         Box(width(grow=GROW), clip=true, ui_label("3D update failed: $(first(v.glb_error, 80))", 12px; color=warn_fg)),
         arch_btn!(v, :retry_3d, :retry_3d; words="Retry 3D")),
-    Box(width(grow=GROW), height(grow=GROW), viewer))
+    Box(width(grow=GROW), height(grow=GROW), stage))
 end
 
 drawer_pane(v::ArchView) = begin
   v.drawer === :none && return ()
+  if v.drawer === :properties
+    errored = v.result !== nothing && !v.result.ok
+    return (build_properties_drawer(v, v.source, active_result(v), v.canvas.selected_kind, v.canvas.selected_id,
+                                    action -> act!(v, action), (make, key) -> part!(make, v, key);
+                                    errored=errored),)
+  end
   pal = palette()
   scroll = part!(() -> Scroll(width(grow=GROW), height(grow=GROW)), v, (:drawer_scroll, v.drawer))
   rows = Any[]
@@ -758,5 +857,6 @@ end
 
 export COMPILE_DEBOUNCE_SEC, EXPORT_FORMATS, ArchView, ArchButton, ArchDrawerRow,
        wire_canvas!, active_result, needs_3d, edited, summary_text, lint_counts,
+       has_selection, select_object!, apply_inspector_edit!,
        set_source!, save_file!, save_arch!, reload_file!, set_mode!, jump_to_line!,
        export_plan!, start_install_deps!, tick!, act!

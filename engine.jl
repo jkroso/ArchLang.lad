@@ -1,8 +1,7 @@
 @use "github.com/jkroso/Prospects.jl" @def
 @use "github.com/jkroso/JSON.jl" json parse_json
 @use SHA: sha256
-@use Base64: base64decode
-@use "./model" LintIssue PlanResult parse_plan_result
+@use "./model" GlbData LintIssue PlanResult parse_glb_data parse_plan_result
 
 const WORKER_DIR = joinpath(@__DIR__, "worker")
 const WORKER_SCRIPT = joinpath(WORKER_DIR, "worker.mjs")
@@ -31,7 +30,7 @@ const INSTALLING_DEPS = Threads.Atomic{Bool}(false)
 
 const COMPILE_CACHE = Dict{String,PlanResult}()
 const COMPILE_ORDER = String[]
-const GLB_CACHE = Dict{String,Vector{UInt8}}()
+const GLB_CACHE = Dict{String,GlbData}()
 const GLB_ORDER = String[]
 
 const COMPILE_JOBS = Dict{Any,CoalesceSlot}()
@@ -190,17 +189,20 @@ end
 
 glb_cache_key(src::AbstractString, roof::Bool) = source_hash(src) * (roof ? ":roof" : ":open")
 
-compile_glb_sync(source::AbstractString; roof::Bool=false)::Vector{UInt8} = begin
+compile_glb_data_sync(source::AbstractString; roof::Bool=false)::GlbData = begin
   src = String(source)
   key = glb_cache_key(src, roof)
   cached = cache_get(GLB_CACHE, key)
   cached !== nothing && return cached
   payload = Dict{String,Any}("source" => src, "options" => Dict{String,Any}("roof" => roof))
   data = call_worker("compile_glb", payload)
-  bytes = base64decode(String(data["glb_base64"]))
-  cache_put!(GLB_CACHE, GLB_ORDER, MAX_GLB_CACHE, key, bytes)
-  bytes
+  glb = parse_glb_data(data)
+  cache_put!(GLB_CACHE, GLB_ORDER, MAX_GLB_CACHE, key, glb)
+  glb
 end
+
+compile_glb_sync(source::AbstractString; roof::Bool=false)::Vector{UInt8} =
+  compile_glb_data_sync(source; roof=roof).bytes
 
 export_file_sync(source::AbstractString, path::AbstractString, format::Union{AbstractString,Symbol}; roof::Bool=true) = begin
   fmt = lowercase(String(format))
@@ -319,6 +321,11 @@ request_glb!(on_done::Function, key, source::AbstractString; roof::Bool=false) =
 request_glb!(key, source::AbstractString, on_done::Function; roof::Bool=false) =
   enqueue_job!(GLB_JOBS, key, source, on_done, src -> compile_glb_sync(src; roof=roof), _ -> nothing)
 
+request_glb_data!(on_done::Function, key, source::AbstractString; roof::Bool=false) =
+  enqueue_job!(GLB_JOBS, key, source, on_done, src -> compile_glb_data_sync(src; roof=roof), _ -> nothing)
+request_glb_data!(key, source::AbstractString, on_done::Function; roof::Bool=false) =
+  enqueue_job!(GLB_JOBS, key, source, on_done, src -> compile_glb_data_sync(src; roof=roof), _ -> nothing)
+
 install_env_path(bin::AbstractString) = begin
   dirs = String[dirname(bin)]
   rt = find_js_runtime()
@@ -363,5 +370,6 @@ end
 __init__() = atexit(stop_worker!)
 
 export find_js_runtime, deps_installed, running, stop_worker!, clear_caches!,
-       ping_sync, compile_sync, compile_glb_sync, export_file_sync, finish_sync,
-       request_compile!, request_glb!, install_deps_async!
+       ping_sync, compile_sync, compile_glb_sync, compile_glb_data_sync,
+       export_file_sync, finish_sync, request_compile!, request_glb!,
+       request_glb_data!, install_deps_async!

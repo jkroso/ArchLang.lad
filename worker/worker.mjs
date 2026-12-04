@@ -83,7 +83,8 @@ function parseViewBox(svg) {
 const AUTO_ID_KINDS = new Set(["room", "door", "window", "opening", "wall"]);
 
 function collectAstSpans(A, ast, resolved, source) {
-  const spans = new Map();
+  const byId = new Map();
+  const bySpan = new Map();
   const autoCounts = Object.create(null);
 
   function walkList(list) {
@@ -112,14 +113,20 @@ function collectAstSpans(A, ast, resolved, source) {
         span_end: spanEnd,
         size_span_start: sizeSpanStart,
         size_span_end: sizeSpanEnd,
+        node,
       };
+
+      if (rawEnd > rawStart) {
+        const spanKey = `${rawStart}:${rawEnd}`;
+        if (!bySpan.has(spanKey)) bySpan.set(spanKey, info);
+      }
 
       const rawId = typeof node.id === "string" ? node.id.trim() : "";
       if (rawId) {
-        spans.set(rawId, info);
+        byId.set(rawId, info);
       } else if (AUTO_ID_KINDS.has(kind)) {
         autoCounts[kind] = (autoCounts[kind] || 0) + 1;
-        spans.set(`${kind}_${autoCounts[kind]}`, info);
+        byId.set(`${kind}_${autoCounts[kind]}`, info);
       }
 
       // Recurse into nested statement containers (level, zone, strip, for, if, etc.)
@@ -142,25 +149,39 @@ function collectAstSpans(A, ast, resolved, source) {
     for (const el of list) {
       if (!el || typeof el !== "object") continue;
       const id = typeof el.id === "string" ? el.id.trim() : "";
-      if (!id || spans.has(id)) continue;
+      if (!id || byId.has(id)) continue;
       const rawStart = typeof el.span?.start === "number" ? el.span.start : 0;
       const rawEnd = typeof el.span?.end === "number" ? el.span.end : 0;
+      const spanHit = rawEnd > rawStart ? bySpan.get(`${rawStart}:${rawEnd}`) : null;
+      if (spanHit) {
+        byId.set(id, spanHit);
+        continue;
+      }
       const [spanStart, spanEnd] = utf8Span(source, rawStart, rawEnd);
       const line = rawEnd > rawStart ? safeLineCol(A, source, rawStart).line : 0;
-      spans.set(id, {
+      byId.set(id, {
         kind: el.kind || "",
         line,
         span_start: spanStart,
         span_end: spanEnd,
         size_span_start: 0,
         size_span_end: 0,
+        node: null,
       });
     }
   }
 
   addIrFallback(resolved?.ir?.elements);
   addIrFallback(resolved?.ir?.walls);
-  return spans;
+  return { byId, bySpan };
+}
+
+function lookupAstMeta(astSpans, id, rawSpan) {
+  if (rawSpan && typeof rawSpan.start === "number" && typeof rawSpan.end === "number" && rawSpan.end > rawSpan.start) {
+    const bySpan = astSpans.bySpan.get(`${rawSpan.start}:${rawSpan.end}`);
+    if (bySpan) return bySpan;
+  }
+  return id ? astSpans.byId.get(id) : undefined;
 }
 
 function normalizeDiagnostic(A, d, source, fallbackSeverity = "warning") {
@@ -350,9 +371,26 @@ async function handleCompile(req) {
     }
   }
 
+  const irElements = Array.isArray(resolved?.ir?.elements) ? resolved.ir.elements : [];
+  const irById = new Map();
+  const irWallsBySpan = new Map();
+  for (const el of irElements) {
+    if (!el || typeof el !== "object") continue;
+    const id = typeof el.id === "string" ? el.id.trim() : "";
+    if (id && !irById.has(id)) irById.set(id, el);
+    if (el.kind === "walls" && typeof el.span?.start === "number" && typeof el.span?.end === "number") {
+      irWallsBySpan.set(`${el.span.start}:${el.span.end}`, el);
+    }
+  }
+
+  const storeyHeight = Number(desc?.heights?.storey_height) || 0;
+
   const rooms = (Array.isArray(desc?.rooms) ? desc.rooms : []).map((r) => {
-    const sp = astSpans.get(r.id);
+    const irEl = irById.get(r.id);
+    const sp = lookupAstMeta(astSpans, r.id, irEl?.span);
+    const astNode = sp?.node;
     const bbox = r.bbox || { x: 0, y: 0, w: 0, h: 0 };
+    const height = Number(irEl?.height ?? astNode?.height?.value ?? storeyHeight) || 0;
     return {
       id: String(r.id || ""),
       label: String(r.label || r.id || ""),
@@ -360,6 +398,7 @@ async function handleCompile(req) {
       y: Number(bbox.y) || 0,
       w: Number(bbox.w) || 0,
       h: Number(bbox.h) || 0,
+      height,
       area_m2: Number(r.area_m2) || 0,
       net_area_m2: Number(r.net_area_m2) || 0,
       doors: doorCountByRoom[r.id] || 0,
@@ -375,7 +414,8 @@ async function handleCompile(req) {
 
   const irWalls = Array.isArray(resolved?.ir?.walls) ? resolved.ir.walls : [];
   const walls = irWalls.map((w) => {
-    const sp = astSpans.get(w.id);
+    const sp = lookupAstMeta(astSpans, w.id, w.span);
+    const astNode = sp?.node;
     let spanStart = sp?.span_start ?? 0;
     let spanEnd = sp?.span_end ?? 0;
     let line = sp?.line ?? 0;
@@ -388,10 +428,32 @@ async function handleCompile(req) {
     const points = Array.isArray(w.points)
       ? w.points.map((p) => [Number(p.x) || 0, Number(p.y) || 0])
       : [];
+    const fromRooms = w._derived?.from === "rooms";
+    const wallsEl =
+      fromRooms && typeof w.span?.start === "number" && typeof w.span?.end === "number"
+        ? irWallsBySpan.get(`${w.span.start}:${w.span.end}`)
+        : null;
+    const category = String(w.category || "");
+    const thickness = Number(w.thickness) || 0;
+    const exteriorThickness = fromRooms
+      ? Number(wallsEl?.exterior ?? astNode?.exterior?.value) || 0
+      : category === "exterior"
+        ? thickness
+        : 0;
+    const partitionThickness = fromRooms
+      ? Number(wallsEl?.partition ?? astNode?.partition?.value) || 0
+      : category === "partition"
+        ? thickness
+        : 0;
     return {
       id: String(w.id || ""),
-      category: String(w.category || ""),
-      thickness: Number(w.thickness) || 0,
+      category,
+      thickness,
+      height: Number(w.height ?? astNode?.height?.value) || 0,
+      status: String(w.status || astNode?.status || "existing"),
+      from_rooms: fromRooms,
+      exterior_thickness: exteriorThickness,
+      partition_thickness: partitionThickness,
       closed: Boolean(w.closed),
       points,
       line,
@@ -410,24 +472,79 @@ async function handleCompile(req) {
     for (const op of w.openings) {
       const id = String(op.ownerId || op.id || "");
       const kind = String(op.kind || "opening");
-      const sp = astSpans.get(id);
+      const irEl = irById.get(id);
+      const sp = lookupAstMeta(astSpans, id, irEl?.span);
+      const astNode = sp?.node;
       let roomOrBetween = "";
+      let relation = "";
+      let descItem = null;
       if (doorMap.has(id)) {
         const d = doorMap.get(id);
+        descItem = d;
         roomOrBetween = Array.isArray(d.between) ? d.between.join(" / ") : String(d.relation || "");
+        relation = String(d.relation || "");
       } else if (winMap.has(id)) {
         const win = winMap.get(id);
+        descItem = win;
         roomOrBetween = String(win.room || win.relation || "");
+        relation = String(win.relation || "");
       } else if (openMap.has(id)) {
         const o = openMap.get(id);
+        descItem = o;
         roomOrBetween = Array.isArray(o.between) ? o.between.join(" / ") : String(o.room || o.relation || "");
+        relation = String(o.relation || "");
       }
+
+      let openingKind = "";
+      if (kind === "door") {
+        openingKind = String(irEl?.doorKind || astNode?.doorKind || descItem?.kind || "");
+      } else if (kind === "window") {
+        openingKind = String(irEl?.windowKind || astNode?.windowKind || descItem?.kind || "");
+      }
+
+      let swing = "";
+      if (kind === "door") {
+        if (typeof astNode?.swingBuilding === "string" && astNode.swingBuilding) {
+          swing = astNode.swingBuilding;
+        } else if (typeof astNode?.swingInto === "string" && astNode.swingInto) {
+          swing = `into ${astNode.swingInto}`;
+        } else if (typeof astNode?.swing === "string" && astNode.swing) {
+          swing = astNode.swing;
+        } else if (typeof irEl?._swingBuilding === "string" && irEl._swingBuilding) {
+          swing = irEl._swingBuilding;
+        }
+      }
+
+      let hinge = "";
+      if (typeof astNode?.hinge === "string" && astNode.hinge) {
+        hinge = astNode.hinge;
+      } else if (!astNode && kind === "door" && (!openingKind || openingKind === "hinged")) {
+        hinge = typeof irEl?.hinge === "string" ? irEl.hinge : "";
+      }
+
+      const slide = typeof astNode?.slide === "string" ? astNode.slide : "";
+      const wallCat = String(w.category || "");
+      const exterior = wallCat
+        ? wallCat === "exterior"
+        : Boolean(
+            (astNode?.attach && !astNode?.between) ||
+              (Array.isArray(descItem?.between) && descItem.between.includes("exterior")),
+          );
+
       openings.push({
         id,
         kind,
         x: Number(op.at?.x) || 0,
         y: Number(op.at?.y) || 0,
         width: Number(op.width) || 0,
+        sill: Number(op.sill ?? irEl?.sill ?? astNode?.sill?.value) || 0,
+        head: Number(op.head ?? irEl?.head ?? astNode?.head?.value) || 0,
+        opening_kind: openingKind,
+        swing,
+        hinge,
+        slide,
+        exterior,
+        relation,
         room_or_between: roomOrBetween,
         line: sp?.line ?? 0,
         span_start: sp?.span_start ?? 0,
@@ -435,6 +552,41 @@ async function handleCompile(req) {
       });
     }
   }
+
+  const furniture = irElements
+    .filter((el) => el && el.kind === "furniture")
+    .map((el) => {
+      const id = String(el.id || "");
+      const sp = lookupAstMeta(astSpans, id, el.span);
+      const astNode = sp?.node;
+      let spanStart = sp?.span_start ?? 0;
+      let spanEnd = sp?.span_end ?? 0;
+      let line = sp?.line ?? 0;
+      if (spanEnd === 0 && typeof el.span?.start === "number" && typeof el.span?.end === "number") {
+        [spanStart, spanEnd] = utf8Span(source, el.span.start, el.span.end);
+        if (line === 0 && el.span.end > el.span.start) {
+          line = safeLineCol(A, source, el.span.start).line;
+        }
+      }
+      return {
+        id,
+        category: String(el.category || astNode?.category || ""),
+        room: String(el.room || astNode?.room || ""),
+        x: Number(el.at?.x) || 0,
+        y: Number(el.at?.y) || 0,
+        w: Number(el.size?.w) || 0,
+        h: Number(el.size?.h) || 0,
+        rotate: Number(el.rotate ?? astNode?.rotate?.value) || 0,
+        anchor: String(el._authored?.anchor || astNode?.place?.anchor || ""),
+        flush: Boolean(el.flush ?? astNode?.place?.flush ?? false),
+        mirror: Boolean(el._mirror ?? el.mirror ?? astNode?.mirror ?? false),
+        line,
+        span_start: spanStart,
+        span_end: spanEnd,
+        size_span_start: sp?.size_span_start ?? 0,
+        size_span_end: sp?.size_span_end ?? 0,
+      };
+    });
 
   const diagnostics = mergeDiagnostics(A, source, lint, comp);
   if (compThrow && !diagnostics.some((d) => d.severity === "error")) {
@@ -468,6 +620,7 @@ async function handleCompile(req) {
     rooms,
     walls,
     openings,
+    furniture,
     diagnostics,
     total_area_m2: Number(totals.floor_area_m2) || 0,
     net_area_m2: Number(totals.net_floor_area_m2 ?? totals.gross_internal_area_m2) || 0,
@@ -478,7 +631,112 @@ async function handleCompile(req) {
   };
 }
 
-async function buildGlbBuffer(source, opts = {}) {
+const PICKABLE_BOX3D_KINDS = new Set(["floor", "wall", "door", "window", "opening", "furniture"]);
+
+function computeMeshBounds3d(mesh) {
+  let minX = Infinity;
+  let minY = Infinity;
+  let minZ = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  let maxZ = -Infinity;
+  const byKey = new Map();
+
+  for (const n of mesh.nodes) {
+    const shells = Array.isArray(n.shells) ? n.shells : [];
+    const rawKind = String(n.kind || "");
+    const boxKind = rawKind === "floor" ? "room" : rawKind;
+    const boxId = String(n.id || "");
+    const trackBox = Boolean(boxKind && boxId && PICKABLE_BOX3D_KINDS.has(rawKind));
+    let box = null;
+    if (trackBox) {
+      const key = `${boxKind}\0${boxId}`;
+      box = byKey.get(key);
+      if (!box) {
+        box = {
+          kind: boxKind,
+          id: boxId,
+          minX: Infinity,
+          minY: Infinity,
+          minZ: Infinity,
+          maxX: -Infinity,
+          maxY: -Infinity,
+          maxZ: -Infinity,
+        };
+        byKey.set(key, box);
+      }
+    }
+
+    for (const s of shells) {
+      const pos = s?.positions;
+      if (!pos || pos.length < 3) continue;
+      for (let i = 0; i + 2 < pos.length; i += 3) {
+        // writeGlb divides micrometres by 1e6 -> glTF Y-up metres (gx, gy, gz).
+        // GLTF.jl UPRIGHT transforms Y-up to STLViewer Z-up: (x, y, z) = (gx, -gz, gy).
+        const x = pos[i] / 1e6;
+        const y = -pos[i + 2] / 1e6;
+        const z = pos[i + 1] / 1e6;
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+        if (z < minZ) minZ = z;
+        if (z > maxZ) maxZ = z;
+        if (box) {
+          if (x < box.minX) box.minX = x;
+          if (x > box.maxX) box.maxX = x;
+          if (y < box.minY) box.minY = y;
+          if (y > box.maxY) box.maxY = y;
+          if (z < box.minZ) box.minZ = z;
+          if (z > box.maxZ) box.maxZ = z;
+        }
+      }
+    }
+  }
+
+  if (!Number.isFinite(minX)) {
+    return { middle: [0, 0, 0], reach: 1, boxes3d: [] };
+  }
+
+  const mx = (minX + maxX) / 2;
+  const my = (minY + maxY) / 2;
+  const mz = (minZ + maxZ) / 2;
+
+  let maxDistSq = 0;
+  for (const n of mesh.nodes) {
+    const shells = Array.isArray(n.shells) ? n.shells : [];
+    for (const s of shells) {
+      const pos = s?.positions;
+      if (!pos || pos.length < 3) continue;
+      for (let i = 0; i + 2 < pos.length; i += 3) {
+        const dx = pos[i] / 1e6 - mx;
+        const dy = -pos[i + 2] / 1e6 - my;
+        const dz = pos[i + 1] / 1e6 - mz;
+        const d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 > maxDistSq) maxDistSq = d2;
+      }
+    }
+  }
+
+  const boxes3d = [];
+  for (const b of byKey.values()) {
+    if (!Number.isFinite(b.minX)) continue;
+    boxes3d.push({
+      kind: b.kind,
+      id: b.id,
+      min: [b.minX, b.minY, b.minZ],
+      max: [b.maxX, b.maxY, b.maxZ],
+    });
+  }
+
+  return {
+    middle: [mx, my, mz],
+    reach: Math.sqrt(maxDistSq),
+    boxes3d,
+  };
+}
+
+async function buildGlbData(source, opts = {}) {
   const { adaptPlan, buildMesh, writeGlb } = await loadArchLang3d();
   const a3 = adaptPlan(source);
   if (!a3 || !a3.ok) {
@@ -493,17 +751,30 @@ async function buildGlbBuffer(source, opts = {}) {
   const mesh = includeRoof
     ? rawMesh
     : { ...rawMesh, nodes: rawMesh.nodes.filter((n) => n.kind !== "roof") };
+  const bounds = computeMeshBounds3d(mesh);
   const glbBytes = await writeGlb(mesh);
-  return Buffer.from(glbBytes);
+  return {
+    buffer: Buffer.from(glbBytes),
+    middle: bounds.middle,
+    reach: bounds.reach,
+    boxes3d: bounds.boxes3d,
+  };
+}
+
+async function buildGlbBuffer(source, opts = {}) {
+  return (await buildGlbData(source, opts)).buffer;
 }
 
 async function handleCompileGlb(req) {
   const source = typeof req.source === "string" ? req.source : "";
   const opts = req.options && typeof req.options === "object" ? req.options : {};
-  const buf = await buildGlbBuffer(source, opts);
+  const glb = await buildGlbData(source, opts);
   return {
-    glb_base64: buf.toString("base64"),
-    byte_length: buf.byteLength,
+    glb_base64: glb.buffer.toString("base64"),
+    byte_length: glb.buffer.byteLength,
+    middle: glb.middle,
+    reach: glb.reach,
+    boxes3d: glb.boxes3d,
   };
 }
 

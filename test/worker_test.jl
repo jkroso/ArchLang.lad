@@ -1,6 +1,7 @@
 @use Test: @testset, @test, @test_throws
-@use "../model" PlanResult parse_plan_result
+@use "../model" PlanResult FurnitureInfo Box3D GlbData parse_plan_result parse_glb_data
 @use "../engine" => E
+@use "github.com/jkroso/UI.jl/Interface/Semantic/GLTF" => GLTF
 
 const VALID_PLAN = """
 plan "Studio" {
@@ -16,6 +17,24 @@ plan "Studio" {
 const INVALID_PLAN = """
 plan "Broken" {
   room id=a at (0, 0) size BAD
+}
+"""
+
+const RICH_PLAN = """
+plan "Rich Studio" {
+  height 2900
+  room id=living at (0, 0) size 4600x4000 label "Living"
+  room id=kitchen right-of living size 3200x2200 label "Kitchen"
+  room id=bath below kitchen align left size 3200x1800 label "Bath"
+  walls from rooms exterior 200 partition 100
+  wall id=w_custom partition thickness 150 height 2800 status new { (1000, 1000) (2000, 1000) }
+  door on living.bottom at center width 900 head 2100 swing inward hinge left
+  door id=d_pocket pocket between living and kitchen at center width 1000 slide right
+  opening between living and bath at center width 1200 head 2200
+  window casement on living.top at center width 1800 sill 900 head 2100 hinge right
+  window id=w_fixed on kitchen.top at center width 1200
+  furniture sofa in living anchor left flush size 900x2000 rotate 270 mirror
+  furniture id=f_desk desk in living anchor top-right size 1200x600
 }
 """
 
@@ -39,8 +58,17 @@ plan "Broken" {
     )
     res = parse_plan_result(d)
     @test res.ok && res.title == "" && isempty(res.rooms) && isempty(res.walls)
-    @test isempty(res.openings) && isempty(res.diagnostics)
+    @test isempty(res.openings) && isempty(res.furniture) && isempty(res.diagnostics)
     @test res.total_area_m2 == 0.0 && res.room_count == 0
+
+    g = parse_glb_data(Dict{String,Any}(
+      "glb_base64" => nothing,
+      "middle" => [1, 2],
+      "reach" => -5,
+      "boxes3d" => nothing,
+    ))
+    @test g isa GlbData
+    @test isempty(g.bytes) && g.middle == (0.0, 0.0, 0.0) && g.reach == 1.0 && isempty(g.boxes)
   end
 
   @testset "ping_sync and compile_sync valid plan" begin
@@ -70,6 +98,7 @@ plan "Broken" {
 
     @test living.label == "Living"
     @test (living.x, living.y, living.w, living.h) == (0.0, 0.0, 4500.0, 3800.0)
+    @test living.height == 0.0
     @test living.area_m2 ≈ 17.1 atol=0.05
     @test living.doors == 2
     @test living.windows == 1
@@ -114,6 +143,98 @@ plan "Broken" {
     @test res3.ok && res3.title == "Studio"
   end
 
+  @testset "enriched rooms, walls, openings, and furniture metadata" begin
+    res = E.compile_sync(RICH_PLAN)
+    @test res.ok
+    bytes = codeunits(RICH_PLAN)
+
+    # Rooms carry storey height
+    living = only(filter(r -> r.id == "living", res.rooms))
+    @test living.height == 2900.0
+
+    # Walls: both `walls from rooms` and explicit `wall`
+    ext = only(filter(w -> w.id == "exterior", res.walls))
+    @test ext.from_rooms
+    @test ext.thickness == 200.0
+    @test ext.exterior_thickness == 200.0
+    @test ext.partition_thickness == 100.0
+    @test ext.height == 2900.0
+    @test ext.status == "existing"
+    @test startswith(String(bytes[ext.span_start+1:ext.span_end]), "walls from rooms")
+
+    part_derived = only(filter(w -> w.id == "living|kitchen", res.walls))
+    @test part_derived.from_rooms
+    @test part_derived.thickness == 100.0
+    @test part_derived.exterior_thickness == 200.0
+    @test part_derived.partition_thickness == 100.0
+
+    custom = only(filter(w -> w.id == "w_custom", res.walls))
+    @test !custom.from_rooms
+    @test custom.category == "partition"
+    @test custom.thickness == 150.0
+    @test custom.height == 2800.0
+    @test custom.status == "new"
+    @test startswith(String(bytes[custom.span_start+1:custom.span_end]), "wall id=w_custom")
+
+    # Openings: door, pocket door, opening, casement window, fixed window
+    d_ext = only(filter(o -> o.id == "door_1", res.openings))
+    @test d_ext.kind == "door"
+    @test d_ext.width == 900.0 && d_ext.head == 2100.0 && d_ext.sill == 0.0
+    @test d_ext.opening_kind == ""
+    @test d_ext.swing == "inward"
+    @test d_ext.hinge == "left"
+    @test d_ext.exterior
+    @test occursin("living.bottom", d_ext.relation)
+    @test startswith(String(bytes[d_ext.span_start+1:d_ext.span_end]), "door on living.bottom")
+
+    d_pkt = only(filter(o -> o.id == "d_pocket", res.openings))
+    @test d_pkt.kind == "door"
+    @test d_pkt.opening_kind == "pocket"
+    @test d_pkt.width == 1000.0 && d_pkt.head == 2100.0
+    @test d_pkt.swing == "" && d_pkt.hinge == "" && d_pkt.slide == "right"
+    @test !d_pkt.exterior
+    @test occursin("between living and kitchen", d_pkt.relation)
+
+    op = only(filter(o -> o.kind == "opening", res.openings))
+    @test op.width == 1200.0 && op.head == 2200.0 && op.sill == 0.0
+    @test op.opening_kind == "" && op.swing == "" && op.hinge == ""
+    @test !op.exterior
+
+    w_case = only(filter(o -> o.id == "window_1", res.openings))
+    @test w_case.kind == "window"
+    @test w_case.opening_kind == "casement"
+    @test w_case.width == 1800.0 && w_case.sill == 900.0 && w_case.head == 2100.0
+    @test w_case.hinge == "right" && w_case.swing == ""
+    @test w_case.exterior
+
+    w_fix = only(filter(o -> o.id == "w_fixed", res.openings))
+    @test w_fix.kind == "window"
+    @test w_fix.opening_kind == "" && w_fix.hinge == ""
+    @test w_fix.sill == 900.0 && w_fix.head == 2100.0
+    @test w_fix.exterior
+
+    # Furniture: auto-ID + explicit ID with full geometry, flags, and UTF-8 spans
+    @test length(res.furniture) == 2
+    sofa = only(filter(f -> f.category == "sofa", res.furniture))
+    @test sofa isa FurnitureInfo
+    @test sofa.id == "sofa_1"
+    @test sofa.room == "living"
+    @test sofa.w == 900.0 && sofa.h == 2000.0
+    @test sofa.rotate == 270.0
+    @test sofa.anchor == "left"
+    @test sofa.flush && sofa.mirror
+    @test sofa.line > 0
+    @test startswith(String(bytes[sofa.span_start+1:sofa.span_end]), "furniture sofa")
+    @test String(bytes[sofa.size_span_start+1:sofa.size_span_end]) == "900x2000"
+
+    desk = only(filter(f -> f.id == "f_desk", res.furniture))
+    @test desk.category == "desk" && desk.room == "living"
+    @test desk.w == 1200.0 && desk.h == 600.0
+    @test desk.rotate == 0.0 && desk.anchor == "top-right"
+    @test !desk.flush && !desk.mirror
+    @test String(bytes[desk.size_span_start+1:desk.size_span_end]) == "1200x600"
+  end
+
   @testset "UTF-8 byte offsets with non-ASCII labels" begin
     utf8_plan = """
     plan "Café" {
@@ -153,23 +274,61 @@ plan "Broken" {
     @test only(filter(r -> r.id == "living", ok_after.rooms)).w == 4600.0
   end
 
-  @testset "compile_glb_sync" begin
+  @testset "compile_glb_sync and compile_glb_data_sync" begin
+    glb_data = E.compile_glb_data_sync(VALID_PLAN)
+    @test glb_data isa GlbData
+    @test length(glb_data.bytes) > 1000
+    @test glb_data.bytes[1:4] == Vector{UInt8}(codeunits("glTF"))
+    @test glb_data.reach > 0.0
+    @test !isempty(glb_data.boxes)
+
+    # Backwards-compatible compile_glb_sync shares the exact cached bytes
     glb_open = E.compile_glb_sync(VALID_PLAN)
     @test glb_open isa Vector{UInt8}
-    @test length(glb_open) > 1000
-    @test glb_open[1:4] == Vector{UInt8}(codeunits("glTF"))
+    @test glb_open === glb_data.bytes
 
     # Roof-on GLB is larger and cached separately from default open-interior GLB
+    glb_roof_data = E.compile_glb_data_sync(VALID_PLAN; roof=true)
     glb_roof = E.compile_glb_sync(VALID_PLAN; roof=true)
-    @test glb_roof isa Vector{UInt8}
+    @test glb_roof === glb_roof_data.bytes
     @test glb_roof[1:4] == Vector{UInt8}(codeunits("glTF"))
     @test length(glb_roof) > length(glb_open)
     @test E.compile_glb_sync(VALID_PLAN; roof=false) === glb_open
     @test E.compile_glb_sync(VALID_PLAN; roof=true) === glb_roof
 
-    # Cache hit
-    glb2 = E.compile_glb_sync(VALID_PLAN)
-    @test glb2 === glb_open
+    # Verify 3D boxes, middle, and reach against real GLTF.jl Z-up positions on RICH_PLAN
+    rich_glb = E.compile_glb_data_sync(RICH_PLAN; roof=false)
+    @test rich_glb.bytes[1:4] == Vector{UInt8}(codeunits("glTF"))
+    kinds = Set(b.kind for b in rich_glb.boxes)
+    @test "room" in kinds
+    @test "wall" in kinds
+    @test "door" in kinds
+    @test "window" in kinds
+    @test "opening" in kinds
+    @test "furniture" in kinds
+    @test !("floor" in kinds)
+    @test !("slab" in kinds)
+    @test !("roof" in kinds)
+    @test any(b -> b.kind == "room" && b.id == "living", rich_glb.boxes)
+    @test any(b -> b.kind == "furniture" && b.id == "sofa_1", rich_glb.boxes)
+    @test any(b -> b.kind == "furniture" && b.id == "f_desk", rich_glb.boxes)
+    @test any(b -> b.kind == "door" && b.id == "d_pocket", rich_glb.boxes)
+    @test any(b -> b.kind == "window" && b.id == "window_1", rich_glb.boxes)
+    @test any(b -> b.kind == "wall" && b.id == "w_custom", rich_glb.boxes)
+
+    # Cross-check exact GLTF.jl UPRIGHT Z-up normalization (`middle` and `reach`) and box containment
+    model = GLTF.model(rich_glb.bytes)
+    @test !isempty(model.points)
+    lo = reduce((a, b) -> min.(a, b), model.points)
+    hi = reduce((a, b) -> max.(a, b), model.points)
+    expected_mid = (lo .+ hi) ./ 2
+    expected_reach = sqrt(maximum(p -> sum((p .- expected_mid) .^ 2), model.points))
+    @test all(i -> isapprox(rich_glb.middle[i], expected_mid[i]; atol=1e-4), 1:3)
+    @test isapprox(rich_glb.reach, expected_reach; atol=1e-4)
+    for box in rich_glb.boxes
+      @test all(i -> box.min[i] <= box.max[i], 1:3)
+      @test all(i -> box.min[i] >= lo[i] - 1e-4 && box.max[i] <= hi[i] + 1e-4, 1:3)
+    end
   end
 
   @testset "export_file_sync" begin
@@ -274,6 +433,18 @@ plan "Broken" {
     bad_bytes, bad_err = take!(err_ch)
     @test bad_bytes === nothing
     @test bad_err !== nothing
+
+    # Async GlbData delivery
+    gdata_ch = Channel{Any}(1)
+    E.request_glb_data!("glb-data-doc", RICH_PLAN) do gdata, gerr
+      put!(gdata_ch, (gdata, gerr))
+    end
+    gdata, gerr = take!(gdata_ch)
+    @test gerr === nothing
+    @test gdata isa GlbData
+    @test length(gdata.bytes) > 1000
+    @test gdata.reach > 0.0
+    @test !isempty(gdata.boxes)
 
     # Drained coalescing slots are cleaned up from job maps
     deadline = time() + 2.0
