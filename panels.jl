@@ -68,11 +68,12 @@ end
 
 const TIP_INK = colorant"rgb(236,236,238)"
 
-onmouse(p::Press, e::MouseMove) = begin
-  (p.quiet || isempty(p.tip) || e.window === nothing || rect(p) === nothing) ||
-    show_tooltip!(e.window, Box(padding(10px, 7px), ui_label(p.tip, 12px; color=TIP_INK)), p, placement=:bottom, gap=6px)
-  handled
-end
+"Show `tip` under the node `n`, which the mouse is over, as a tooltip"
+show_tip!(window, n, tip) =
+  (isempty(tip) || window === nothing || rect(n) === nothing) ||
+    show_tooltip!(window, Box(padding(10px, 7px), ui_label(tip, 12px; color=TIP_INK)), n, placement=:bottom, gap=6px)
+
+onmouse(p::Press, e::MouseMove) = (p.quiet || show_tip!(e.window, p, p.tip); handled)
 
 "A panel over the plan. A click on it, or a move of the mouse over it, isn't the plan's."
 @def mutable struct Card <: SemanticUI
@@ -213,5 +214,5 @@ onkey(l::MenuLine, e::KeyPress{Keys.mouse_left}) = begin
 end
 onkey(::MenuLine, ::KeyPress{Keys.mouse_right}) = handled
 
-export RIBBON_ROW, faded, mixed, panel_colour, panel_look, foot_colour, Press, Card, Grip,
+export RIBBON_ROW, faded, mixed, panel_colour, panel_look, foot_colour, Press, Card, Grip, show_tip!,
        icon_look, tab_look, tool_look, word_look, divider, Menu, MenuLine, MENU_KEY, menu!, menu_width

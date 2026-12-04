@@ -24,7 +24,7 @@ line_with(src, words) = only(l for l in split(src, '\n') if occursin(words, l))
   @testset "what typed code puts in the file" begin
     # ArchLang reads these as the same length, so the file keeps the code
     @test read_length("1.2m") == Typed("1.2m", nothing, 1200.0)
-    @test read_length("900") == Typed("900", nothing, 900.0)
+    @test read_length("900mm") == Typed("900mm", nothing, 900.0)
     @test read_length("1m + 20cm") == Typed("1m + 20cm", nothing, 1200.0)
     @test read_length("(1m + 2m)/2") == Typed("(1m + 2m)/2", nothing, 1500.0)
     @test read_length("sqrt(2)*1m").text == "sqrt(2)*1m"
@@ -41,6 +41,8 @@ line_with(src, words) = only(l for l in split(src, '\n') if occursin(words, l))
     @test startswith(read_length("2 +"), "ParseError")
     @test startswith(read_length("\"x\""), "Needs a length")
     @test startswith(read_length(""), "Type a length")
+    # As in Julia, a number with no unit isn't a length
+    @test read_length("900") == "Needs a unit, like 900mm"
   end
 
   @testset "ArchLang's text as Julia code" begin
@@ -89,12 +91,12 @@ line_with(src, words) = only(l for l in split(src, '\n') if occursin(words, l))
     src = set_length(src, s, e, "width", :width, read_length("1.2m"))
     @test line_with(src, "window on") == "  window on living.top at center width 1.2m head 4000  # Julia: head: 2 + 2m = 4000"
     s, e = span_of(src, "window on")
-    src = set_length(src, s, e, "head", :head, read_length("2100"))
-    @test line_with(src, "window on") == "  window on living.top at center width 1.2m head 2100"
+    src = set_length(src, s, e, "head", :head, read_length("2100mm"))
+    @test line_with(src, "window on") == "  window on living.top at center width 1.2m head 2100mm"
     # A length changed by hand shows the file's own text, and not the comment's code
     hand = replace(PLAN, "width 1200" => "width 70  # Julia: width: 2 + 3cm = 50")
     s, e = span_of(hand, "window on")
-    @test length_code(hand, s, e, "width", :width) == "70"
+    @test length_code(hand, s, e, "width", :width) == "70mm"
     # A comment of the person's own stays
     own = replace(PLAN, "width 1200" => "width 1200  # over the sink")
     s, e = span_of(own, "window on")
@@ -111,10 +113,10 @@ line_with(src, words) = only(l for l in split(src, '\n') if occursin(words, l))
     @test occursin("size 1m - 10cm x 2000 rotate 270", src)
     s, e = span_of(src, "furniture sofa")
     @test length_code(src, s, e, :w, :width) == "1m - 10cm"
-    @test length_code(src, s, e, :h, :depth) == "2000"
+    @test length_code(src, s, e, :h, :depth) == "2000mm"
     # Two plain numbers stay as tight as they were
     s, e = span_of(PLAN, "furniture sofa")
-    @test occursin("size 950x2000 rotate", set_length(PLAN, s, e, :w, :width, read_length("950")))
+    @test occursin("size 950x2000 rotate", set_length(PLAN, s, e, :w, :width, Typed("950", nothing, 950.0)))
     s, e = span_of(PLAN, "room id=living")
     src = set_length(PLAN, s, e, :h, :depth, read_length("2 + 3cm"))
     @test line_with(src, "room id=living") == "  room id=living at (0, 0) size 4.6m x 50 label \"Living\"  # Julia: depth: 2 + 3cm = 50"

@@ -93,6 +93,19 @@ notify_untoast!(key; in_window=nothing) = begin
   nothing
 end
 
+"""
+Ladder's own field of Julia code, holding `text`, or nothing when ArchLang runs
+without Ladder. Its code has the colours of code, and the keys that move and
+change its text work as they do on a page. ⌘Return runs its code in the module
+`workspace`, and shows what it comes to after it.
+"""
+code_input(text::AbstractString; workspace=nothing) =
+  (has_ladder() && isdefined(ladder(), :code_field)) ? ladder().code_field(String(text); workspace=workspace) : nothing
+"The code in the field `box` that `code_input` made"
+input_code(box) = ladder().field_code(box)
+"Put `text` in the field `box` that `code_input` made"
+set_input_code!(box, text::AbstractString) = (ladder().set_field_code!(box, String(text)); box)
+
 "Open a macOS `NSSavePanel` with `default_name`; returns `nothing` in headless runs or on cancel."
 choose_save_path(w, default_name::AbstractString; dir::AbstractString="") = begin
   (Sys.isapple() && w !== nothing && hasproperty(w, :glfw) && !isempty(w.glfw)) || return nothing
@@ -163,4 +176,4 @@ end
 export LADDER, set_ladder!, has_ladder, ladder, FALLBACK_PALETTE,
        palette, dark_theme, surface_back, sans_font, mono_font, ui_label,
        host_editor, rasterize_svg, forget_svg!, notify_news!, notify_toast!, notify_untoast!, choose_save_path,
-       save_host_page!, toggle_fullscreen!, export_png_fallback
+       save_host_page!, toggle_fullscreen!, export_png_fallback, code_input, input_code, set_input_code!

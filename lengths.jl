@@ -1,6 +1,8 @@
 # A length in the panel of a part is Julia code, like `1.2m + 30cm`. Julia
-# works out what it comes to, with the units of Units.jl. A plain number is
-# in millimetres, as ArchLang reads one.
+# works out what it comes to, with the units of Units.jl. As in Julia, a
+# length has its unit: a plain number isn't one, and the field says so. When
+# Ladder shows the plan, the field is Ladder's own field of Julia code, so its
+# code has the colours of code and its keys work as they do on a page.
 #
 # ArchLang has sums of its own: `1m + 20cm`, `2400/2` and `sqrt(2)*1m` are
 # lengths there too, so the plan's file keeps the code itself when ArchLang
@@ -132,6 +134,15 @@ end
 squashed(s) = replace(String(s), r"\s+" => "")
 
 """
+The plan's own text of a length as Julia code, with its unit: a plain number,
+which ArchLang takes as millimetres, gets `mm`, and `in` becomes `inch`.
+"""
+plan_code(text::AbstractString) = occursin(r"^\d*\.?\d+$", text) ? text * "mm" : julia_code(text)
+
+"Is `code` one length and its unit, like `1400mm` or `1.2m`, and nothing more?"
+one_length(code::AbstractString) = occursin(r"^\d*\.?\d+(mm|cm|m|ft|inch)$", strip(code))
+
+"""
 A length that was typed in a field: the `text` that the plan's file gets,
 the `code` that a comment keeps (or nothing when the file's text is the
 code), and how many millimetres it is.
@@ -148,11 +159,13 @@ What the code `code` that was typed in a field puts in the plan's file: a
 """
 read_length(code::AbstractString) = begin
   code = String(strip(code))
-  isempty(code) && return "Type a length, like 1.2m or 900"
+  isempty(code) && return "Type a length, like 1.2m or 900mm"
   x, failed = evaluate(code)
   failed && return shown(x, true)
   mm = millimetres(x)
   mm === nothing && return "Needs a length, and this comes to $(shown(x))"
+  # As in Julia, a number is no length until it has a unit
+  x isa Units.Length || return "Needs a unit, like $(shown(x))mm"
   ex = try Meta.parse(code) catch; nothing end
   a = ex === nothing ? nothing : archlang(ex)
   text = a !== nothing && abs(a.value - mm) < 1 ? a.text : figures(round(mm, digits=1))
@@ -396,8 +409,8 @@ length_code(source::AbstractString, start0::Int, end0::Int, key, name) = begin
   span === nothing && return nothing
   text = text_at(src, span)
   code = kept_code(src, statement_header_end(codeunits(src), start0, end0), name, text)
-  code === nothing ? julia_code(text) : code
+  code === nothing ? plan_code(text) : code
 end
 
-export Typed, read_length, set_length, length_code, size_spans, clause_span, julia_code, archlang, millimetres, figures,
-       kept_codes, keep_code
+export Typed, read_length, set_length, length_code, size_spans, clause_span, julia_code, plan_code, one_length, archlang, millimetres, figures,
+       kept_codes, keep_code, workspace

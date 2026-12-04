@@ -1072,6 +1072,9 @@ try
       @test describe(v) !== nothing
       del_btn = v.parts[(:pbtn, ((:wall, ext_wall.id), :delete))]
       @test del_btn isa PropButton && del_btn.words == "Delete All Walls"
+      # Delete is a trash can in the panel's heading, and the panel has no button that goes to the part's line
+      @test del_btn.compact && del_btn.icon == "trash" && del_btn.tip == "Delete all the walls made from the rooms"
+      @test !any(k -> k isa Tuple && k[1] === :pbtn && k[2] isa Tuple && k[2][end] === :jump_line, keys(v.parts))
 
       # 4. Numeric PropField no-op commit does NOT mutate source or fire on_commit
       field_commits = Any[]
@@ -1101,10 +1104,12 @@ try
       empty!(commits)
       src_before = v.source
       focus(wf.input)
-      wf.input.text = "2400"
+      # The plan's plain number shows with its unit, as Julia code
+      @test wf.input.text == "1500mm" && wf.hint == ""
+      wf.input.text = "2400mm"
       @test onkey(wf, KeyPress{Keys.escape}(0, w_ui)) === handled
       @test w_ui.focus === v
-      @test wf.input.text == "1500"
+      @test wf.input.text == "1500mm"
       @test v.source == src_before && isempty(commits)
 
       # Unhandled keys (e.g. Backspace / letter) are swallowed by PropField; Tab returns nothing
@@ -1114,16 +1119,16 @@ try
       @test onkey(wf, KeyPress{Keys.tab}(0, w_ui)) === nothing
 
       # PropButton press cancels stale draft in focused PropField and shifts focus to host (Delete acts only on release)
-      wf.input.text = "2999"
+      wf.input.text = "2999mm"
       del_win = v.parts[(:pbtn, ((:window, win_ok.id), :delete))]::PropButton
       @test onkey(del_win, KeyPress{Keys.mouse_left}(0, w_ui)) === handled
       @test w_ui.focus === v
-      @test wf.input.text == "1500"
+      @test wf.input.text == "1500mm"
       @test v.source == src_before && isempty(commits)
 
       # Real Window focus change triggers UI.jl onblur -> commits edited PropField!
       focus(wf.input)
-      wf.input.text = "1700"
+      wf.input.text = "1700mm"
       ver_blur = v.result_version
       focus(v)
       @test wait_for!(() -> !v.compiling && v.result_version > ver_blur && v.result !== nothing && v.result.ok, v)
@@ -1132,9 +1137,9 @@ try
 
       # Enter commits once and blurring to host does not double-commit
       frame(w_ui)
-      @test wf.value_text == "1700"
+      @test wf.value_text == "1700mm"
       focus(wf.input)
-      wf.input.text = "1900"
+      wf.input.text = "1.9m"
       ver_ent = v.result_version
       @test onkey(wf, KeyPress{Keys.enter}(0, w_ui)) === handled
       @test w_ui.focus === v
@@ -1145,12 +1150,12 @@ try
       # ⌘S commits pending PropField draft and bubbles (returns nothing) so ArchView can save updated source
       frame(w_ui)
       focus(wf.input)
-      wf.input.text = "2100"
+      wf.input.text = "2100mm"
       w_ui.keys |= Keys.cmd
       ver_save = v.result_version
       @test onkey(wf, KeyPress{Keys.s}(0, w_ui)) === nothing
       w_ui.keys ⊻= Keys.cmd
-      @test occursin("width 2100", v.source)
+      @test occursin("width 2100mm", v.source)
       @test length(commits) == 3
       @test wait_for!(() -> !v.compiling && v.result_version > ver_save && v.result !== nothing && v.result.ok, v)
       # Subsequent blur without editing does NOT double-commit
@@ -1177,7 +1182,13 @@ try
       @test occursin("width 50  # Julia: width: 2 + 3cm = 50", v.source)
       @test wait_for!(() -> !v.compiling && v.result_version > ver_code && v.result !== nothing && v.result.ok, v)
       frame(w_ui)
-      @test wf.value_text == "2 + 3cm"
+      @test wf.value_text == "2 + 3cm" && wf.hint == "50 mm"
+      # A number with no unit isn't a length: the field says so and keeps it
+      focus(wf.input)
+      wf.input.text = "900"
+      @test onkey(wf, KeyPress{Keys.enter}(0, w_ui)) === handled
+      @test wf.wrong == "Needs a unit, like 900mm" && occursin("width 50  #", v.source)
+      focus(v)
 
       # Code that isn't a length stays in the field, which keeps the keyboard and says what's wrong
       src_code = v.source

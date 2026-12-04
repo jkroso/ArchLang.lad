@@ -1,13 +1,13 @@
 @use "github.com/jkroso/Prospects.jl" @def
-@use "github.com/jkroso/MiniFB.jl" KeyPress KeyRelease Keys onkey
+@use "github.com/jkroso/MiniFB.jl" KeyPress KeyRelease MouseMove Keys onkey onmouse
 @use "github.com/jkroso/UI.jl" Box Column Row Scroll Text TextInput Icon SemanticUI GrowType Alignment WrapMode width height padding background border radius px describe handled focus onblur window_of ishovered cursor click_starts! click_ends!
 @use Colors: @colorant_str, RGBA
 @use "./model" RoomInfo WallInfo OpeningInfo FurnitureInfo PlanResult
 @use "./source_edit" parse_dim_mm snap_mm statement_header_end can_resize_room rewrite_room_dimension can_resize_furniture rewrite_furniture_dimension set_clause_value remove_clause set_statement_flag set_door_kind set_window_kind set_room_label delete_statement splice_bytes
 @use "./canvas" format_dim_human
-@use "./host" palette dark_theme sans_font ui_label
-@use "./panels" faded mixed panel_colour panel_look foot_colour icon_look word_look menu! menu_width
-@use "./lengths" Typed read_length set_length length_code size_spans keep_code figures text_at kept_codes comment_of
+@use "./host" palette dark_theme sans_font ui_label code_input input_code set_input_code!
+@use "./panels" faded mixed panel_colour panel_look icon_look word_look menu! menu_width show_tip!
+@use "./lengths" workspace Typed read_length set_length length_code size_spans keep_code figures one_length text_at kept_codes comment_of
 
 const GROW = GrowType.Grow
 const CLEAR = RGBA(0.0, 0.0, 0.0, 0.0)
@@ -279,7 +279,9 @@ end
   on::Bool = false
   off::Bool = false
   danger::Bool = false
-  compact::Bool = false   # a − or + beside a field: only its icon
+  compact::Bool = false   # only its icon, as the heading's buttons
+  icon::String = ""       # the icon of a compact button, or "" for the icon of its words
+  tip::String = ""        # what it does, in a tooltip while the mouse is over it
   grow_w::Bool = false
   tick::Bool = false      # a box to tick, with its words at its right
   cell::Bool = false      # a cell of a grid of choices, like the anchor's
@@ -303,11 +305,11 @@ describe(b::PropButton) = begin
                Box(ui_label(b.words, 12px; color=b.off ? faded(pal.dim, 0.6) : pal.ink)))
   end
   if b.compact
-    icon = b.words == "−" ? "dash" : b.words == "+" ? "plus" : b.words == "×" ? "x-lg" : ""
+    icon = !isempty(b.icon) ? b.icon : b.words == "−" ? "dash" : b.words == "+" ? "plus" : b.words == "×" ? "x-lg" : ""
+    ink = b.off ? faded(pal.dim, 0.5) : b.danger && hovered ? pal.removed : pal.dim
     return Box(width(22px), height(FIELD_H), radius(5px), Alignment.Center, justify=Alignment.Center,
                background(hovered ? pal.hover : CLEAR),
-      isempty(icon) ? ui_label(b.words, 12px; color=b.off ? faded(pal.dim, 0.5) : pal.dim) :
-                      Icon(icon, size=14px, color=b.off ? faded(pal.dim, 0.5) : pal.dim))
+      isempty(icon) ? ui_label(b.words, 12px; color=ink) : Icon(icon, size=14px, color=ink))
   end
   if b.cell
     return Row(width(grow=GROW), height(26px), radius(5px), Alignment.Center, justify=Alignment.Center,
@@ -323,12 +325,10 @@ cancel_field!(host, window) = begin
   (window === nothing || host === nothing) && return nothing
   foc = window.focus
   if foc !== nothing && foc !== host
-    p = foc.parent
+    p = prop_field_of(foc)
     if p isa PropField
       p.cancelled = true
-      p.input.text = p.value_text
-      p.input.anchor = 0
-      p.input.cursor = 0
+      reset_text!(p)
     end
     focus(host)
   end
@@ -339,16 +339,15 @@ prop_button_cancels_field(action) =
   action === :close_properties || (action isa Tuple && length(action) >= 2 && action[1] === :prop)
 
 cursor(b::PropButton) = b.off ? :arrow : :hand
+onmouse(b::PropButton, e::MouseMove) = (show_tip!(e.window, b, b.tip); handled)
 onkey(b::PropButton, ev::KeyPress{Keys.mouse_left}) = begin
   if !b.off && ev.window !== nothing && b.host !== nothing
     foc = ev.window.focus
     if foc !== nothing && foc !== b.host
-      p = foc.parent
+      p = prop_field_of(foc)
       if p isa PropField && prop_button_cancels_field(b.action)
         p.cancelled = true
-        p.input.text = p.value_text
-        p.input.anchor = 0
-        p.input.cursor = 0
+        reset_text!(p)
       end
       focus(b.host)
     end
@@ -412,6 +411,35 @@ end
     font_size = 12px,
     look = (_, txt) -> Row(width(grow=GROW), height(grow=GROW), Alignment.Center, clip=true, txt),
   )
+  code_box::Any = nothing  # Ladder's own field of Julia code, in place of `input`, for a length when Ladder shows the plan
+end
+
+"What the field `f` is typed in: Ladder's field of code for a length, or else its TextInput"
+entry(f::PropField) = f.code_box === nothing ? f.input : f.code_box
+
+"The text in the field `f`"
+typed_text(f::PropField) = f.code_box === nothing ? f.input.text : input_code(f.code_box)
+
+"Put `text` in the field `f`, with nothing selected"
+put_text!(f::PropField, text::AbstractString) = begin
+  f.code_box === nothing || return (set_input_code!(f.code_box, text); f)
+  f.input.text = text
+  f.input.anchor = 0
+  f.input.cursor = 0
+  f
+end
+
+"True for the node `n` when the field `f` has the keyboard while `n` has it: Ladder's field of code has an editor inside it"
+is_entry(f::PropField, n) = n === f.input || (f.code_box !== nothing && (n === f.code_box || n === f.code_box.sub))
+
+"The field of the panel that `n` is part of, or nothing"
+prop_field_of(n) = begin
+  for _ in 1:3
+    (n === nothing || !hasproperty(n, :parent)) && return nothing
+    n = n.parent
+    n isa PropField && return n
+  end
+  nothing
 end
 
 """
@@ -419,28 +447,24 @@ Give the part what's typed in the field `f`. It's false when it isn't taken,
 as code that isn't a length, and then the field says why.
 """
 commit_prop_field!(f::PropField) = begin
-  txt = strip(f.input.text)
+  txt = strip(typed_text(f))
   if f.code
     f.wrong = ""
     txt == strip(f.value_text) && (reset_text!(f); return true)
     typed = read_length(txt)
-    typed isa AbstractString && (f.wrong = typed; f.wrong_text = String(f.input.text); return false)
+    typed isa AbstractString && (f.wrong = typed; f.wrong_text = String(typed_text(f)); return false)
     f.on_commit !== nothing && f.on_commit((:prop, f.prop, typed))
   elseif f.numeric
     mm = to_mm(txt)
     prev_mm = to_mm(f.value_text)
     if mm === nothing || txt == strip(f.value_text) || (prev_mm !== nothing && round(Int, mm) == round(Int, prev_mm))
-      f.input.text = f.value_text
-      f.input.anchor = 0
-      f.input.cursor = 0
+      reset_text!(f)
       return nothing
     end
     f.on_commit !== nothing && f.on_commit((:prop, f.prop, mm))
   else
     if txt == strip(f.value_text)
-      f.input.text = f.value_text
-      f.input.anchor = 0
-      f.input.cursor = 0
+      reset_text!(f)
       return nothing
     end
     f.on_commit !== nothing && f.on_commit((:prop, f.prop, String(txt)))
@@ -448,7 +472,7 @@ commit_prop_field!(f::PropField) = begin
   true
 end
 
-reset_text!(f::PropField) = (f.input.text = f.value_text; f.input.anchor = 0; f.input.cursor = 0; f)
+reset_text!(f::PropField) = put_text!(f, f.value_text)
 
 describe(f::PropField) = begin
   pal = palette()
@@ -456,26 +480,27 @@ describe(f::PropField) = begin
   f.input.font_family = sans_font()
   f.input.color = pal.ink
   f.input.placeholder = f.placeholder
-  w = window_of(f.input)
-  is_foc = (w !== nothing && w.focus === f.input)
-  if !is_foc && f.input.text != f.value_text
-    f.input.text = f.value_text
-    f.input.anchor = 0
-    f.input.cursor = 0
-  end
-  hint = f.code ? (is_foc && f.input.text != f.value_text ? "" : f.hint) : f.suffix
-  field = Row(width(grow=GROW), field_look(is_foc, ishovered(f.input))..., padding(0px, 8px, 0px, 9px), child_gap=4px, Alignment.Center,
-      Box(width(grow=GROW), height(grow=GROW), f.input),
-      (isempty(hint) ? () : (Box(ui_label(hint, 11px; color=pal.dim)),))...)
+  w = window_of(f)
+  is_foc = w !== nothing && is_entry(f, w.focus)
+  !is_foc && typed_text(f) != f.value_text && reset_text!(f)
+  hint = f.code ? (is_foc && typed_text(f) != f.value_text ? "" : f.hint) : f.suffix
+  hint_box = isempty(hint) ? () : (Box(ui_label(hint, 11px; color=pal.dim)),)
+  look = field_look(is_foc, ishovered(entry(f)))
+  # Ladder's field of code is as tall as its text, which goes on to more lines when it's longer than the field
+  field = f.code_box === nothing ?
+    Row(width(grow=GROW), look..., padding(0px, 8px, 0px, 9px), child_gap=4px, Alignment.Center,
+        Box(width(grow=GROW), height(grow=GROW), f.input), hint_box...) :
+    Row(width(grow=GROW), height(min=FIELD_H), look[2:end]..., padding(4px, 8px, 4px, 9px), child_gap=4px, Alignment.Center,
+        f.code_box, hint_box...)
   # What's wrong with what was typed shows under it, until it's changed
-  (isempty(f.wrong) || f.input.text != f.wrong_text) && return field
+  (isempty(f.wrong) || typed_text(f) != f.wrong_text) && return field
   Column(width(grow=GROW), child_gap=4px, Alignment.Start, field,
     Text(f.wrong, size=11px, family=sans_font(), color=pal.removed, wrap=WrapMode.words))
 end
 
 onblur(f::PropField, from) = begin
-  from === f.input || return nothing
-  already = f.cancelled || f.committed || (f.committed_text !== nothing && strip(f.input.text) == f.committed_text)
+  is_entry(f, from) || return nothing
+  already = f.cancelled || f.committed || (f.committed_text !== nothing && strip(typed_text(f)) == f.committed_text)
   already || commit_prop_field!(f)
   # Code that wasn't taken goes when the field loses the keyboard, and the field shows the length again
   f.wrong = ""
@@ -500,9 +525,7 @@ end
 onkey(f::PropField, ::KeyPress{Keys.escape}) = begin
   f.cancelled = true
   f.wrong = ""
-  f.input.text = f.value_text
-  f.input.anchor = 0
-  f.input.cursor = 0
+  reset_text!(f)
   w = window_of(f)
   (w !== nothing && f.host !== nothing) && focus(f.host)
   f.cancelled = false
@@ -519,7 +542,7 @@ onkey(f::PropField, ev::KeyPress{K}) where K = begin
   if mod_held
     if K == Keys.s
       commit_prop_field!(f)
-      f.committed_text = String(strip(f.input.text))
+      f.committed_text = String(strip(typed_text(f)))
     end
     return nothing
   end
@@ -528,7 +551,7 @@ end
 
 # --- Builder helpers ---------------------------------------------------------------------
 
-prop_btn!(part_fn, host, on_act, key, action; words="", on=false, off=false, danger=false, compact=false, grow_w=false, tick=false, cell=false) = begin
+prop_btn!(part_fn, host, on_act, key, action; words="", on=false, off=false, danger=false, compact=false, grow_w=false, tick=false, cell=false, icon="", tip="") = begin
   b = part_fn(() -> PropButton(), (:pbtn, key))
   b.host = host
   b.on_act = on_act
@@ -541,6 +564,8 @@ prop_btn!(part_fn, host, on_act, key, action; words="", on=false, off=false, dan
   b.grow_w = grow_w
   b.tick = tick
   b.cell = cell
+  b.icon = icon
+  b.tip = tip
   b
 end
 
@@ -557,6 +582,10 @@ prop_field!(part_fn, host, on_act, key, prop::Symbol, val_text::AbstractString;
   f.placeholder = String(placeholder)
   f.code = code
   f.hint = String(hint)
+  if code && f.code_box === nothing
+    f.code_box = code_input(f.value_text; workspace=workspace())
+    f.code_box === nothing || setfield!(f.code_box, :parent, f)
+  end
   f
 end
 
@@ -578,10 +607,11 @@ labelled(label_text::AbstractString, thing) =
 
 """
 A length of the part `obj` of the kind `kind`, which is `mm` long: a field
-of Julia code, like `1.2m + 30cm`. It shows the code that the plan's text
-keeps for it, or the plan's own text, and at its right "mm" when that's a
-plain number, or how long it is when it isn't. A plan that doesn't say the
-length shows `mm`, and a length that can't be changed shows only how long it is.
+of Julia code with its unit, like `1400mm` or `1.2m + 30cm`. It shows the
+code that the plan's text keeps for it, or the plan's own text, and at its
+right how long that is when it's more than one length. A plan that doesn't say
+the length shows `mm`, and a length that can't be changed shows only how long it is.
+When Ladder shows the plan, the field is Ladder's own field of Julia code.
 """
 length_row(part_fn, host, on_act, source, kind::Symbol, obj, obj_key, label_text::AbstractString, prop::Symbol, mm::Real) = begin
   pal = palette()
@@ -590,8 +620,8 @@ length_row(part_fn, host, on_act, source, kind::Symbol, obj, obj_key, label_text
   # A side of a size that the plan doesn't write as `size <w> x <h>` can't be changed here
   fixed = key === nothing || ((key === :w || key === :h) && code === nothing)
   fixed && return labelled(label_text, info_box(format_dim_human(round(Int, Float64(mm)))))
-  code = something(code, figures(round(Int, Float64(mm))))
-  hint = occursin(r"^\d*\.?\d+$", code) ? "mm" : figures(round(Float64(mm), digits=1)) * " mm"
+  code = something(code, figures(round(Int, Float64(mm))) * "mm")
+  hint = one_length(code) ? "" : figures(round(Float64(mm), digits=1)) * " mm"
   labelled(label_text, prop_field!(part_fn, host, on_act, (obj_key, prop), prop, code; numeric=false, code=true, hint=hint))
 end
 
@@ -633,8 +663,8 @@ end
 
 """
 Build the panel with the properties of the part `(kind, id)` of the plan, as
-SolidCraft's forms: a heading with its icon, name and a button that closes it,
-a row for each property, and a band under them with its buttons. It has
+SolidCraft's forms: a heading with its icon, its name, a button that deletes
+it and a button that closes the panel, then a row for each property. It has
 `corners` that round, and it's `tall` at most: its rows scroll.
 """
 build_properties_drawer(host, source::AbstractString, res::Union{Nothing,PlanResult},
@@ -646,11 +676,16 @@ build_properties_drawer(host, source::AbstractString, res::Union{Nothing,PlanRes
   line = faded(pal.line, 0.7)
 
   title, sub_id = obj === nothing ? ("Properties", "") : object_header_info(kind, obj)
+  # A part that has its own statement in the code can be deleted. A wall made from the rooms takes all such walls with it.
+  bin = obj === nothing || obj.span_end <= obj.span_start ? () :
+    (prop_btn!(part_fn, host, on_act, ((kind, id), :delete), (:prop, :delete, nothing); compact=true, danger=true, icon="trash",
+               words=(kind === :wall && obj isa WallInfo && obj.from_rooms) ? "Delete All Walls" : "Delete",
+               tip=(kind === :wall && obj isa WallInfo && obj.from_rooms) ? "Delete all the walls made from the rooms" : "Delete $(lowercase(title))"),)
   header = Row(width(grow=GROW), height(40px), padding(0px, 6px, 0px, 12px), child_gap=8px, Alignment.Center,
                border(1px, :solid, line)[:bottom],
                Icon(obj === nothing ? "sliders" : kind_icon(kind), size=16px, color=pal.ink),
                Box(width(grow=GROW), clip_x=true, Alignment.Start, ui_label(title, 13.5px; color=pal.ink, weight="Semibold")),
-               prop_btn!(part_fn, host, on_act, :close_props, :close_properties; words="×", compact=true))
+               bin..., prop_btn!(part_fn, host, on_act, :close_props, :close_properties; words="×", compact=true, tip="Close"))
 
   notice = errored ? (
     Row(width(grow=GROW), padding(12px, 7px), Alignment.Center,
@@ -661,16 +696,13 @@ build_properties_drawer(host, source::AbstractString, res::Union{Nothing,PlanRes
              wrap=WrapMode.words)),
   ) : ()
 
-  card(body...; foot=()) =
+  card(body...) =
     Column(width(INSPECTOR_W), panel_look(corners)..., clip=true, Alignment.Start,
       header, notice...,
       # Rows that are taller than the room under the toolbar scroll
-      Scroll(width(grow=GROW), (tall === nothing ? () : (height(max=max(tall - 40px - (isempty(foot) ? 0px : 49px), 80px)),))...,
+      Scroll(width(grow=GROW), (tall === nothing ? () : (height(max=max(tall - 40px, 80px)),))...,
              key=:properties_rows,
-        Column(width(grow=GROW), padding(12px, 10px), child_gap=7px, Alignment.Start, body...)),
-      # The buttons stay in sight while the rows scroll
-      (isempty(foot) ? () : (Row(width(grow=GROW), padding(12px, 10px), child_gap=8px, Alignment.Center,
-                                 background(foot_colour(pal)), border(1px, :solid, line)[:top], foot...),))...)
+        Column(width(grow=GROW), padding(12px, 10px), child_gap=7px, Alignment.Start, body...)))
 
   obj === nothing && return card(Text("Select a room, wall, door, window, or furniture item to see its properties.",
                                       size=12px, family=sans_font(), color=pal.dim, wrap=WrapMode.words))
@@ -754,17 +786,7 @@ build_properties_drawer(host, source::AbstractString, res::Union{Nothing,PlanRes
     end
   end
 
-  foot = Any[]
-  if obj.line > 0
-    push!(foot, prop_btn!(part_fn, host, on_act, (obj_key, :jump_line), (:jump_line, obj.line);
-                          words="Edit L$(obj.line)", grow_w=true))
-  end
-  if obj.span_end > obj.span_start
-    del_words = (kind === :wall && obj isa WallInfo && obj.from_rooms) ? "Delete All Walls" : "Delete"
-    push!(foot, prop_btn!(part_fn, host, on_act, (obj_key, :delete), (:prop, :delete, nothing);
-                          words=del_words, danger=true, grow_w=true))
-  end
-  card(rows...; foot=foot)
+  card(rows...)
 end
 
 export INSPECTOR_W, PropButton, PropField, PropChoice, commit_prop_field!, find_selected_object, apply_property_edit, build_properties_drawer
