@@ -1,14 +1,16 @@
 @use Test: @testset, @test, @test_throws
 @use "github.com/jkroso/MiniFB.jl" Window Keys KeyPress KeyRelease onkey
 @use "github.com/jkroso/UI.jl" Box width height describe px STLViewer show! rect frame cursor save_scene handled focus onblur
-@use "../model" RoomInfo WallInfo OpeningInfo FurnitureInfo Box3D GlbData PlanResult
+@use "../model" RoomInfo WallInfo OpeningInfo FurnitureInfo Box3D GlbData PlanResult LintIssue
 @use "../engine" => E
 @use "../source_edit" starter_plan
 @use "../host" => H
 @use "../canvas" ArchCanvas MAX_SVG_CACHE bucket_side ensure_svg_file! svg_image_key fit_transform plan_to_screen screen_to_plan fit_view! zoom_at! room_handles hit_handle hit_element hover_badge_text pointer_down! pointer_move! pointer_up!
 @use "../pick3d" BOX3D_PRIORITY Arch3DStage pick_box3d stl_sight stl_depth_hit pick_3d_at
 @use "../inspector" PropButton PropField commit_prop_field! find_selected_object apply_property_edit
-@use "../arch_view" ArchView active_result needs_3d edited summary_text lint_counts has_selection select_object! apply_inspector_edit! set_source! save_file! reload_file! set_mode! jump_to_line! export_plan! tick! act!
+@use "github.com/jkroso/UI.jl/Interface/testing" move! click!
+@use "github.com/jkroso/UI.jl" popups
+@use "../arch_view" ArchView active_result needs_3d edited summary_text lint_counts has_selection select_object! pointed made_for apply_inspector_edit! set_source! save_file! reload_file! set_mode! jump_to_line! export_plan! tick! act! browsing tell_checks!
 
 const TEST_PLAN = """
 plan "UI Test Studio" {
@@ -424,15 +426,30 @@ try
 
       # Headless UI tree description works across modes and drawers
       @test describe(v) !== nothing
-      act!(v, :toggle_lint)
-      @test v.drawer === :lint && describe(v) !== nothing
-      act!(v, :toggle_rooms)
-      @test v.drawer === :rooms && describe(v) !== nothing
-      act!(v, :toggle_export)
-      @test v.export_open && describe(v) !== nothing
-      act!(v, :toggle_export)
-      act!(v, :toggle_rooms)
-      @test v.drawer === :none && !v.export_open
+      # The checks show in the list of the plan's parts, which the toolbar's first button hides and shows
+      push!(v.closed, "Checks")
+      act!(v, :show_checks)
+      @test browsing(v) && !("Checks" in v.closed) && describe(v) !== nothing
+      act!(v, :toggle_browser)
+      @test !browsing(v) && describe(v) !== nothing
+      act!(v, :toggle_browser)
+      @test browsing(v) && describe(v) !== nothing
+      # The roof is a line of the list, with an eye that shows and hides it
+      roof_before = v.show_roof
+      act!(v, :toggle_roof)
+      @test v.show_roof != roof_before && describe(v) !== nothing
+      act!(v, :toggle_roof)
+      @test v.show_roof == roof_before
+      # A check that fails is told of in a toast once, and forgotten when it passes. A note isn't a failure.
+      w = ArchView()
+      wc = LintIssue(severity=:warning, code="wc", message="The toilet is too close", hint="Slide it 200 mm")
+      note = LintIssue(severity=:info, code="i", message="A note")
+      tell_checks!(w, PlanResult(ok=true, diagnostics=[wc, note]))
+      @test w.told == Set(["wc|The toilet is too close"])
+      tell_checks!(w, PlanResult(ok=false, diagnostics=LintIssue[]))
+      @test length(w.told) == 1
+      tell_checks!(w, PlanResult(ok=true, diagnostics=LintIssue[]))
+      @test isempty(w.told)
 
       # 2. Broken syntax preserves last_good and marks canvas stale
       good_res = v.last_good
@@ -767,6 +784,56 @@ try
       @test length(picks) == 1 && picks[1] !== nothing
     end
 
+    @testset "The part whose line in the list the mouse is over is lit in 3D" begin
+      v = ArchView()
+      set_source!(v, TEST_PLAN; immediate=true, from_disk=true)
+      @test wait_for!(() -> !v.compiling && v.result !== nothing && v.result.ok, v)
+      delete!(v.closed, "Doors")
+      set_mode!(v, :plan3d)
+      @test wait_for!(() -> !v.glb_loading && v.glb_bytes !== nothing, v; timeout=15.0)
+      w = Window(v, size=(900px, 560px))
+      frame(w); frame(w)
+      viewer = v.viewer3d
+      @test pointed(v) === nothing && viewer.lit === nothing && viewer.picture.glow == C_NULL
+
+      # A door's line lights the door's nodes: its leaf, its casing and its lining, and nothing else
+      door = first(filter(o -> lowercase(o.kind) == "door", v.result.openings))
+      move!(w, v.parts[(:press, (:row, (:door, door.id)))])
+      @test pointed(v) == (:door, door.id)
+      nodes = viewer.model.look.nodes
+      lit = filter(viewer.lit, nodes)
+      @test length(lit) == 3 && all(n -> made_for(n) == ("door", door.id), lit)
+      @test viewer.picture.glow != C_NULL
+
+      # A room is its floor in the 3D model
+      move!(w, v.parts[(:press, (:row, (:room, "bath")))])
+      @test pointed(v) == (:room, "bath")
+      @test map(made_for, filter(viewer.lit, nodes)) == [("floor", "bath")]
+      @test viewer.picture.glow != C_NULL
+
+      # A folder's line and the 3D view light nothing
+      move!(w, v.parts[(:press, (:folder, "Doors"))])
+      @test pointed(v) === nothing && viewer.lit === nothing && viewer.picture.glow == C_NULL
+      move!(w, (450px, 300px))
+      @test pointed(v) === nothing && viewer.picture.glow == C_NULL
+    end
+
+    @testset "The Export menu opens under the Export button" begin
+      v = ArchView()
+      set_source!(v, TEST_PLAN; immediate=true, from_disk=true)
+      @test wait_for!(() -> !v.compiling && v.result !== nothing && v.result.ok, v)
+      w = Window(v, size=(900px, 560px))
+      frame(w); frame(w)
+      button = v.parts[(:press, (:tool, :export_menu))]
+      click!(w, button)
+      frame(w)
+      menu = only(popups(w))
+      b = rect(button)
+      @test menu.target === button
+      @test menu.scene.top >= b.top + b.height
+      @test abs(menu.scene.left - b.left) < 1px
+    end
+
     @testset "Live Properties Inspector: all object kinds, edits, delete, Esc, and Skia render" begin
       rich_src = """
       plan "Inspector Studio" {
@@ -1046,10 +1113,10 @@ try
       @test onkey(wf, KeyPress{Keys.a}(0, w_ui)) === handled
       @test onkey(wf, KeyPress{Keys.tab}(0, w_ui)) === nothing
 
-      # PropButton click cancels stale draft in focused PropField and shifts focus to host
+      # PropButton press cancels stale draft in focused PropField and shifts focus to host (Delete acts only on release)
       wf.input.text = "2999"
-      inc_btn = v.parts[(:pbtn, ((:window, win_ok.id), :width, :inc))]::PropButton
-      @test onkey(inc_btn, KeyPress{Keys.mouse_left}(0, w_ui)) === handled
+      del_win = v.parts[(:pbtn, ((:window, win_ok.id), :delete))]::PropButton
+      @test onkey(del_win, KeyPress{Keys.mouse_left}(0, w_ui)) === handled
       @test w_ui.focus === v
       @test wf.input.text == "1500"
       @test v.source == src_before && isempty(commits)
@@ -1089,6 +1156,45 @@ try
       # Subsequent blur without editing does NOT double-commit
       focus(v)
       @test length(commits) == 3
+
+      # A length is Julia code. Code that ArchLang reads as the same length goes in as it is.
+      frame(w_ui)
+      focus(wf.input)
+      wf.input.text = "1m + 20cm"
+      ver_code = v.result_version
+      @test onkey(wf, KeyPress{Keys.enter}(0, w_ui)) === handled
+      @test occursin("width 1m + 20cm", v.source)
+      @test wait_for!(() -> !v.compiling && v.result_version > ver_code && v.result !== nothing && v.result.ok, v)
+      @test only(filter(o -> o.kind == "window", v.result.openings)).width == 1200.0
+      frame(w_ui)
+      @test wf.value_text == "1m + 20cm"
+
+      # Code that ArchLang reads another way gives it the number, and a comment keeps the code
+      focus(wf.input)
+      wf.input.text = "2 + 3cm"
+      ver_code = v.result_version
+      @test onkey(wf, KeyPress{Keys.enter}(0, w_ui)) === handled
+      @test occursin("width 50  # Julia: width: 2 + 3cm = 50", v.source)
+      @test wait_for!(() -> !v.compiling && v.result_version > ver_code && v.result !== nothing && v.result.ok, v)
+      frame(w_ui)
+      @test wf.value_text == "2 + 3cm"
+
+      # Code that isn't a length stays in the field, which keeps the keyboard and says what's wrong
+      src_code = v.source
+      n_commits = length(commits)
+      focus(wf.input)
+      wf.input.text = "2 +"
+      @test onkey(wf, KeyPress{Keys.enter}(0, w_ui)) === handled
+      @test w_ui.focus === wf.input
+      @test occursin("ParseError", wf.wrong)
+      @test v.source == src_code && length(commits) == n_commits
+      frame(w_ui)
+      @test wf.input.text == "2 +"
+      # Leaving the field puts the length back, and the words go
+      focus(v)
+      frame(w_ui)
+      @test wf.input.text == "2 + 3cm" && isempty(wf.wrong)
+      @test v.source == src_code
 
       # 6. Stale selection is automatically cleared when selected object disappears on recompile
       select_object!(v, :room, "bath")

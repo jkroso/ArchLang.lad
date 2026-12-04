@@ -1,20 +1,30 @@
 @use "github.com/jkroso/Prospects.jl" @def
 @use "github.com/jkroso/MiniFB.jl" KeyPress KeyRelease Keys onkey
-@use "github.com/jkroso/UI.jl" Box Stack Column Row Scroll Text Icon SemanticUI GrowType Alignment WrapMode width height padding background border radius shadow px describe handled window_of ishovered cursor redraw_in! reuse! click_starts! click_ends! STLViewer show!
+@use "github.com/jkroso/UI.jl" Box Stack Column Row Scroll Text Icon SemanticUI GrowType Alignment WrapMode width height padding background border radius shadow px describe handled window_of ishovered cursor redraw_in! rect STLViewer show!
 @use SHA: sha256
 @use Colors: @colorant_str, RGBA
 @use "./model" RoomInfo LintIssue GlbData PlanResult
-@use "./engine" compile_sync export_file_sync request_compile! request_glb_data! install_deps_async! deps_installed find_js_runtime
-@use "./canvas" ArchCanvas fit_view! set_canvas_result! format_dim_human
+@use "./engine" compile_sync export_file_sync finish_sync request_compile! request_glb_data! install_deps_async! deps_installed find_js_runtime
+@use "./canvas" ArchCanvas fit_view! zoom_at! set_canvas_result! format_dim_human humanize_name
 @use "./pick3d" Arch3DStage
 @use "./inspector" INSPECTOR_W find_selected_object apply_property_edit build_properties_drawer
-@use "./host" palette dark_theme surface_back sans_font ui_label host_editor notify_news! notify_toast! choose_save_path save_host_page! toggle_fullscreen! export_png_fallback
+@use "./panels" RIBBON_ROW faded mixed panel_colour panel_look Press Card Grip icon_look tab_look tool_look word_look divider menu!
+@use "./host" LADDER palette dark_theme surface_back sans_font ui_label host_editor notify_news! notify_toast! notify_untoast! choose_save_path save_host_page! toggle_fullscreen! export_png_fallback
 
 const COMPILE_DEBOUNCE_SEC = 0.15
 const EXPORT_FORMATS = ((:svg, "SVG Vector"), (:dxf, "DXF CAD"), (:pdf, "PDF Drawing"), (:png, "PNG Image"), (:glb, "GLB 3D Model"))
-const DRAWER_W = INSPECTOR_W
-const TOOLBAR_H = 36px
+"The icon and the short name of each kind of file that a plan exports to, for the toolbar"
+const EXPORT_BUTTONS = ((:svg, "filetype-svg", "SVG"), (:pdf, "filetype-pdf", "PDF"), (:dxf, "file-earmark-ruled", "DXF"),
+                        (:png, "filetype-png", "PNG"), (:glb, "box", "GLB"))
 const BLOCK_ROUND = 8px
+"How wide the list of the plan's parts at the left is"
+const BROWSER_W = 244px
+"How tall a line of that list is"
+const ROW_H = 26px
+"The folders of the list that are closed when a plan is first shown"
+const FIRST_CLOSED = ("Walls", "Doors", "Windows", "Openings", "Furniture")
+"How many changes Undo can take back"
+const UNDO_MOST = 200
 const GROW = GrowType.Grow
 const CLEAR = RGBA(0.0, 0.0, 0.0, 0.0)
 
@@ -59,7 +69,12 @@ source_hash_hex(s::AbstractString) = bytes2hex(sha256(String(s)))
   glb_loading::Bool = false
   glb_error::String = ""
   show_roof::Bool = false
-  export_open::Bool = false
+  browsing::Union{Nothing,Bool} = nothing   # the list at the left is open; nothing until it's opened or closed, see `browsing`
+  closed::Set{String} = Set{String}(FIRST_CLOSED)   # the folders of that list that are closed
+  told::Set{String} = Set{String}()   # the checks that fail and that a toast has told of, see `tell_checks!`
+  undo::Vector{String} = String[]           # the plan's file as it was before each change, for Undo: see `remember!`
+  redo::Vector{String} = String[]
+  kept::String = ""                         # the plan's file after the last change that Undo can take back
   installing_deps::Bool = false
   deps_error::String = ""
   runtime_ok::Union{Nothing,Bool} = nothing
@@ -116,6 +131,45 @@ select_object!(v::ArchView, kind::Union{Nothing,Symbol}, id::AbstractString="") 
   v
 end
 
+"The kinds of part that have a line in the list and show in 3D"
+const SHOWN_KINDS = (:room, :door, :window, :opening, :furniture, :wall)
+
+"""
+The part whose line in the list the mouse is over, as `(kind, id)`, or nothing.
+The roof's line gives `(:roof, "")`.
+"""
+pointed(v::ArchView) = begin
+  for (key, node) in v.parts
+    (key isa Tuple && length(key) == 2 && key[1] === :press && key[2] isa Tuple && key[2][1] === :row) || continue
+    ishovered(node) || continue
+    part = key[2][2]
+    part === :roof && return (:roof, "")
+    part isa Tuple && part[1] in SHOWN_KINDS && return (part[1], String(part[2]))
+  end
+  nothing
+end
+
+"The kind and the id of the part of the plan that a node of the 3D model's glTF file is made for, as its extras say"
+made_for(node) = begin
+  extras = node isa AbstractDict ? get(node, "extras", nothing) : nothing
+  about = extras isa AbstractDict ? get(extras, "archlang", nothing) : nothing
+  about isa AbstractDict ? (string(get(about, "kind", "")), string(get(about, "id", ""))) : ("", "")
+end
+
+"What the 3D model calls a kind of part. A room is its floor there."
+glb_kind(kind::Symbol) = kind === :room ? "floor" : String(kind)
+
+"Light the part whose line in the list the mouse is over in the 3D model, so you can see which part it is"
+light_pointed!(v::ArchView) = begin
+  v.viewer3d === nothing && return v
+  p = pointed(v)
+  v.viewer3d.lit = p === nothing ? nothing : begin
+    kind, id = glb_kind(p[1]), p[2]
+    node -> (made = made_for(node); made[1] == kind && (p[1] === :roof || made[2] == id))
+  end
+  v
+end
+
 wire_canvas!(v::ArchView) = begin
   c = v.canvas
   c.block_mode = v.block_mode
@@ -123,14 +177,13 @@ wire_canvas!(v::ArchView) = begin
   v.wired && return v
   setfield!(c, :parent, v)
   c.on_select = (kind, elem) -> begin
-    v.export_open = false
     select_object!(v, kind, elem === nothing ? "" : elem.id)
     nothing
   end
   c.on_jump_source = line -> jump_to_line!(v, line)
   c.on_drag_preview = new_src -> apply_canvas_source!(v, new_src; commit=false)
   c.on_drag_commit = new_src -> apply_canvas_source!(v, new_src; commit=true)
-  c.on_interact = () -> (v.export_open = false; nothing)
+  c.on_interact = () -> nothing
   v.wired = true
   v
 end
@@ -160,6 +213,39 @@ summary_text(v::ArchView) = begin
   area = round(res.total_area_m2; digits=1)
   n = res.room_count
   "$(area) m² · $(n) $(n == 1 ? "room" : "rooms")"
+end
+
+"A check that fails, as `tell_checks!` knows it from one compile to the next"
+check_key(d) = "$(d.code)|$(d.message)"
+
+"The toast about the check that `key` names, in the plan's window"
+check_toast(v::ArchView, key) = (:archlang_check, objectid(v), key)
+
+"Tell of the check `d` that fails in a toast. Its title says what's wrong and its words say how to fix it."
+show_check!(v::ArchView, d) = begin
+  push!(v.told, check_key(d))
+  notify_toast!(check_toast(v, check_key(d)), d.message, d.hint; kind=:error, in_window=host_editor(v))
+end
+
+"""
+Tell of each check of the plan `res` that fails, in a toast of its own, once.
+A check that still fails after its toast is closed says nothing more, until it
+passes and fails anew. A toast goes when its check passes. A plan that doesn't
+compile has no checks, and its toasts stay as they are.
+"""
+tell_checks!(v::ArchView, res) = begin
+  (res === nothing || !res.ok) && return v
+  failing = filter(d -> d.severity in (:error, :warning), res.diagnostics)
+  now = Set(check_key(d) for d in failing)
+  for key in collect(v.told)
+    key in now && continue
+    delete!(v.told, key)
+    notify_untoast!(check_toast(v, key); in_window=host_editor(v))
+  end
+  for d in failing
+    check_key(d) in v.told || show_check!(v, d)
+  end
+  v
 end
 
 lint_counts(v::ArchView) = begin
@@ -218,16 +304,23 @@ dispatch_glb!(v::ArchView, h::String) = begin
   v
 end
 
+# The model fills the view, under the panels, as the 2D plan does
+"""
+The viewer of the 3D model, which fills the view, under the panels. In a
+block of a page that doesn't fill the window, it doesn't "fill": then a
+scroll with no key held scrolls the page, and only ⌘ and a scroll zoom, as
+in the 2D plan. Its own round border is then the block's.
+"""
 ensure_viewer3d!(v::ArchView) = begin
-  fill_mode = !v.block_mode || v.full
+  fills = !v.block_mode || v.full
   if v.viewer3d === nothing
     p = isempty(v.path) ? "plan.glb" : v.path
-    v.viewer3d = STLViewer(path=p, fill=fill_mode, foot=false)
+    v.viewer3d = STLViewer(path=p, fill=fills, foot=false)
     setfield!(v.viewer3d, :parent, v.stage3d === nothing ? v : v.stage3d)
   else
-    v.viewer3d.fill = fill_mode
+    v.viewer3d.fill = fills
   end
-  fill_mode || (v.viewer3d.height = max(120px, v.tall - TOOLBAR_H))
+  fills || (v.viewer3d.height = v.tall)
   v.viewer3d
 end
 
@@ -236,7 +329,6 @@ ensure_stage3d!(v::ArchView) = begin
   if v.stage3d === nothing
     stage = Arch3DStage(viewer=viewer, of=v)
     stage.on_pick = hit -> begin
-      v.export_open = false
       if hit === nothing
         select_object!(v, nothing, "")
       else
@@ -268,9 +360,24 @@ apply_inspector_edit!(v::ArchView, prop::Symbol, val) = begin
   v
 end
 
+"""
+Keep the plan's file as it was before a change, so Undo can take the change
+back. Only a plan in a file of its own keeps them: a plan in a page is part of
+the page's text, and the page's own Undo takes back its changes.
+"""
+remember!(v::ArchView, s::AbstractString) = begin
+  (v.block_mode || s == v.kept) && return v
+  push!(v.undo, v.kept)
+  length(v.undo) > UNDO_MOST && popfirst!(v.undo)
+  empty!(v.redo)
+  v.kept = String(s)
+  v
+end
+
 apply_canvas_source!(v::ArchView, new_src::AbstractString; commit::Bool=false) = begin
   s = String(new_src)
   changed = (s != v.source)
+  commit && remember!(v, s)
   v.source = s
   v.dirty = (v.source != v.saved_source)
   v.canvas.source = s
@@ -297,7 +404,11 @@ set_source!(v::ArchView, src::AbstractString; immediate::Bool=false, from_disk::
   if from_disk
     v.saved_source = s
     v.dirty = false
+    v.kept = s
+    empty!(v.undo)
+    empty!(v.redo)
   else
+    remember!(v, s)
     v.dirty = (v.source != v.saved_source)
   end
   if immediate
@@ -420,6 +531,7 @@ tick!(v::ArchView, e=nothing) = begin
       if res !== nothing && res.ok
         v.last_good = res
         v.error_msg = ""
+        tell_checks!(v, res)
         if has_selection(v) && find_selected_object(res, v.canvas.selected_kind, v.canvas.selected_id) === nothing
           select_object!(v, nothing, "")
         end
@@ -450,12 +562,15 @@ tick!(v::ArchView, e=nothing) = begin
       gdata = payload isa GlbData ? payload : nothing
       bytes = payload isa GlbData ? payload.bytes : payload isa Vector{UInt8} ? payload : UInt8[]
       if !isempty(bytes)
+        first_model = v.glb_bytes === nothing
         v.glb_hash = g_key
         v.glb_data = gdata
         v.glb_bytes = bytes
         v.glb_error = ""
         viewer = ensure_viewer3d!(v)
         show!(viewer, bytes)
+        # The first model shows whole in the room that the panels leave. Later ones keep how it's seen.
+        first_model && fit_3d!(v)
       else
         v.glb_error = err === nothing ? "Could not generate 3D model" : sprint(showerror, err)
       end
@@ -537,23 +652,198 @@ tick!(v::ArchView, e=nothing) = begin
   v
 end
 
-# --- Actions & sub-widget events ---------------------------------------------------------
+# --- The panels' places -----------------------------------------------------------------
+#
+# The plan, in 2D or 3D, fills the view. Panels lie over it, as SolidCraft's lie over a design: the toolbar at the top,
+# the list of the plan's parts at the left, the properties of what's selected at the right, and the buttons that
+# choose how it's seen at the bottom. A plan in its own file goes up to the top of the window, with the file's path in
+# its toolbar, as Ladder's SolidCraft, PDF and video editors do: see `crumb_editor`.
+
+"True when the plan is a block of a page that doesn't fill the window: its toolbar then has only its top row"
+compact(v::ArchView) = v.block_mode && !v.full
+
+"""
+Is the list of the plan's parts open? It's open until it's closed, except in a
+block that doesn't fill the window, where it's closed until it's opened.
+"""
+browsing(v::ArchView) = something(v.browsing, !compact(v))
+
+"Open the list of the plan's parts, with its folder of checks open"
+show_checks!(v::ArchView) = (v.browsing = true; delete!(v.closed, "Checks"); v)
+
+"Ask Ladder `f(L)`, or give `default` outside Ladder or when Ladder hasn't got what's asked for"
+ask_ladder(f, default) = (L = LADDER[]; L === nothing ? default : try f(L) catch; default end)
+
+"""
+The editor of the window, when the plan is a file of its own that runs up to
+the window's top, with the file's path in its toolbar, or nothing. Ladder's
+top bar then has only its left end, with its buttons, over the toolbar's left
+end while the sidebar is closed.
+"""
+crumb_editor(v::ArchView) = begin
+  v.block_mode && return nothing
+  e = host_editor(v)
+  e === nothing && return nothing
+  ask_ladder(L -> L.crumb_in_page(e) ? e : nothing, nothing)
+end
+
+"How far down from the view's top the middle of the window's own buttons is, when they're beside the toolbar's top row"
+button_line(v::ArchView) = (e = crumb_editor(v); e === nothing ? nothing : ask_ladder(L -> L.under_bar(e) == 0px ? L.TOPBAR_H / 2 : nothing, nothing))
+
+"How round the corners that the view fills are, `(top left, top right, bottom right, bottom left)`, when its panels go into them"
+edge_rounds(v::ArchView) = begin
+  e = crumb_editor(v)
+  e === nothing && return nothing
+  ask_ladder(nothing) do L
+    L.agent_shows(e) && return ((l, r) = L.page_card_round(e); (l, r, r, l))
+    e.full_screen ? nothing : ntuple(_ -> L.WINDOW_ROUND, 4)
+  end
+end
+
+"How far from the view's left edge the window's own buttons reach over the toolbar's top row"
+corner_room(v::ArchView) = (e = crumb_editor(v); e === nothing ? 0px : ask_ladder(L -> L.bar_corner(e), 0px))
+
+"The snake or the ladder of Ladder's top bar, which goes to the file's other levels, for the end of the toolbar's top row"
+levels_button(v::ArchView) = (e = crumb_editor(v); e === nothing ? nothing : ask_ladder(L -> L.page_levels(e, RIBBON_ROW), nothing))
+
+"How far apart the panels are, and how far from the view's edges: 8px, or 5px beside the window's buttons or in its round corners"
+panel_gap(v::ArchView) = button_line(v) === nothing && edge_rounds(v) === nothing ? 8px : 5px
+"How round a panel's corner is that's in the corner `i` of the view, 1 the top left and on round to 4: its middle is the view's corner's"
+corner_round(v::ArchView, i) = (r = edge_rounds(v); r === nothing ? 9px : max(r[i] - panel_gap(v), 0px))
+"How round the other corners of the panels are"
+panel_round(v::ArchView) = edge_rounds(v) === nothing ? 9px : maximum(i -> corner_round(v, i), 1:4)
+"How far the toolbar's buttons are from its border"
+tab_room(v::ArchView) = panel_gap(v) == 5px ? 3px : 8px
+"How far the toolbar's first button is from the view's left edge"
+ribbon_inset(v::ArchView) = panel_gap(v) + 1px + tab_room(v)
+
+pxf(x) = Float64(convert(px, x).value)
+
+"Where the panel `key` was last drawn, or nothing"
+card_rect(v::ArchView, key) = (c = get(v.parts, (:card, key), nothing); c === nothing ? nothing : rect(c))
+
+"""
+How much of the view the panels cover, as they were last drawn, from its top,
+right, bottom and left: the plan fits in what's left. The properties at the
+right don't count, so the plan doesn't move when something is selected.
+"""
+panel_insets(v::ArchView) = begin
+  box = rect(v)
+  box === nothing && return (0.0, 0.0, 0.0, 0.0)
+  gap = pxf(panel_gap(v))
+  r = card_rect(v, :ribbon)
+  top = r === nothing ? 0.0 : pxf(r.top + r.height - box.top) + gap
+  r = card_rect(v, :views)
+  bottom = r === nothing ? 0.0 : pxf(box.top + box.height - r.top) + gap
+  r = browsing(v) ? card_rect(v, :browser) : nothing
+  left = r === nothing ? 0.0 : pxf(r.left + r.width - box.left) + gap
+  (max(top, 0.0), 0.0, max(bottom, 0.0), max(left, 0.0))
+end
+
+# --- Undo, finish and the 3D views -------------------------------------------------------
+
+can_undo(v::ArchView) = v.block_mode ? (e = host_editor(v); e !== nothing && hasproperty(e, :buf) && !isempty(e.buf.undo)) : !isempty(v.undo)
+can_redo(v::ArchView) = v.block_mode ? (e = host_editor(v); e !== nothing && hasproperty(e, :buf) && !isempty(e.buf.redo)) : !isempty(v.redo)
+
+"""
+Take back the last change to the plan, or with `:redo` make it again. A plan in
+a page is part of the page's text, so the page's own Undo does it.
+"""
+step!(v::ArchView, w, which::Symbol) = begin
+  if v.block_mode
+    e = host_editor(v)
+    (e === nothing || w === nothing) && return v
+    ask_ladder(L -> L.run!(e, w, which), nothing)
+    return v
+  end
+  from, to = which === :undo ? (v.undo, v.redo) : (v.redo, v.undo)
+  isempty(from) && return v
+  push!(to, v.kept)
+  s = pop!(from)
+  v.kept = s
+  v.source = s
+  v.canvas.source = s
+  v.dirty = s != v.saved_source
+  v.preview_dirty = false
+  v.pending_compile_at = 0.0
+  dispatch_compile!(v)
+  v
+end
+
+"Let ArchLang finish the plan: it adds what the plan leaves out, and says how many changes it made"
+finish_plan!(v::ArchView) = begin
+  src = v.source
+  isempty(strip(src)) && return v
+  where_ = host_editor(v)
+  res = try
+    finish_sync(src)
+  catch err
+    notify_toast!(:archlang_finish, "Couldn't finish the floor plan", sprint(showerror, err); kind=:error, in_window=where_)
+    return v
+  end
+  new = v.block_mode ? String(rstrip(res.source, '\n')) : String(res.source)
+  if res.changed && new != src
+    apply_canvas_source!(v, new; commit=true)
+    n = res.changes_count
+    notify_news!(:archlang_finish, "Finished floor plan", "Applied $(n) $(n == 1 ? "fix" : "fixes")."; in_window=where_)
+  else
+    notify_news!(:archlang_finish, "Finished floor plan", "No automatic changes needed."; in_window=where_)
+  end
+  v
+end
+
+"The turn and tilt of the 3D model when it's first shown, and from each named side"
+const HOME_3D = (35.0, 22.0)
+const SIDES_3D = (("Top", 0.0, 90.0), ("Front", 0.0, 0.0), ("Right", 90.0, 0.0))
+
+"Show all of the 3D model in the room that the panels leave"
+fit_3d!(v::ArchView) = begin
+  s = v.viewer3d
+  # As big as the view, and the panels' places, when it was last drawn
+  w, h = get(v.parts, :size, (0.0, 0.0))
+  (s === nothing || w <= 0.0 || h <= 0.0) && return v
+  top, right, bottom, left = v.canvas.insets
+  s.zoom = clamp(min((w - left - right) / w, (h - top - bottom) / h), 0.3, 1.0)
+  s.shift = ((left - right) / 2, (top - bottom) / 2)
+  v
+end
+
+"See the 3D model from the side with `turn` and `tilt`, whole"
+look_3d!(v::ArchView, turn, tilt) = begin
+  s = v.viewer3d
+  s === nothing && return v
+  s.turn, s.tilt = Float64(turn), Float64(tilt)
+  fit_3d!(v)
+end
+
+"Make the 2D plan bigger or smaller by `f`, round the middle of the view"
+zoom_plan!(v::ArchView, f) = begin
+  c = v.canvas
+  bx, by, bw, bh = c.last_box
+  zoom_at!(c, f, bx + bw / 2, by + bh / 2)
+end
+
+# --- Actions -----------------------------------------------------------------------------
 
 act!(v::ArchView, action, w=nothing) = begin
-  action === :toggle_export || (v.export_open = false)
   if action === :fit
-    if needs_3d(v) && v.viewer3d !== nothing
-      v.viewer3d.zoom = 1.0
-      v.viewer3d.shift = (0.0, 0.0)
-    else
-      fit_view!(v.canvas)
-    end
-  elseif action === :toggle_export
-    v.export_open = !v.export_open
-  elseif action === :toggle_lint
-    v.drawer = (v.drawer === :lint ? :none : :lint)
-  elseif action === :toggle_rooms
-    v.drawer = (v.drawer === :rooms ? :none : :rooms)
+    needs_3d(v) && v.viewer3d !== nothing ? look_3d!(v, v.viewer3d.turn, v.viewer3d.tilt) : fit_view!(v.canvas)
+  elseif action === :home
+    look_3d!(v, HOME_3D...)
+  elseif action === :zoom_in
+    zoom_plan!(v, 1.25)
+  elseif action === :zoom_out
+    zoom_plan!(v, 0.8)
+  elseif action === :toggle_browser
+    v.browsing = !browsing(v)
+  elseif action === :show_checks
+    show_checks!(v)
+  elseif action === :undo || action === :redo
+    step!(v, w, action)
+  elseif action === :save
+    save_arch!(v)
+  elseif action === :finish
+    finish_plan!(v)
   elseif action === :toggle_properties
     v.drawer = (v.drawer === :properties ? :none : :properties)
   elseif action === :close_properties
@@ -574,6 +864,13 @@ act!(v::ArchView, action, w=nothing) = begin
     v.glb_requested_hash = ""
     v.glb_error = ""
     isempty(strip(v.source)) || dispatch_glb!(v, glb_key(v))
+  elseif action isa Tuple && action[1] === :fold
+    name = String(action[2])
+    name in v.closed ? delete!(v.closed, name) : push!(v.closed, name)
+  elseif action isa Tuple && action[1] === :look
+    look_3d!(v, action[2], action[3])
+  elseif action isa Tuple && action[1] === :select
+    select_object!(v, action[2], action[3])
   elseif action isa Tuple && action[1] === :mode
     set_mode!(v, action[2])
   elseif action isa Tuple && action[1] === :jump_line
@@ -582,7 +879,6 @@ act!(v::ArchView, action, w=nothing) = begin
     apply_inspector_edit!(v, action[2]::Symbol, length(action) >= 3 ? action[3] : nothing)
   elseif action isa Tuple && action[1] === :export
     fmt = action[2]
-    v.export_open = false
     base = isempty(v.path) ? "plan" : first(splitext(basename(v.path)))
     dir = isempty(v.path) ? "" : dirname(v.path)
     out = choose_save_path(w, "$(base).$(fmt)"; dir=dir)
@@ -593,270 +889,461 @@ act!(v::ArchView, action, w=nothing) = begin
   handled
 end
 
-arch_btn!(v::ArchView, key, action; icon="", words="", on=false, off=false, accent=false, badge_color=nothing) = begin
-  b = part!(() -> ArchButton(of=v), v, (:btn, key))
-  b.action = action
-  b.icon = icon
-  b.words = words
-  b.on = on
-  b.off = off
-  b.accent = accent
-  b.badge_color = badge_color
-  b
-end
-
-describe(b::ArchButton) = begin
-  pal = palette()
-  filled = b.accent && !b.off
-  fg = b.off ? pal.faint : filled ? pal.bg : b.badge_color !== nothing ? b.badge_color : b.on ? pal.accent : pal.ink
-  ic = b.off ? pal.faint : filled ? pal.bg : b.badge_color !== nothing ? b.badge_color : b.on ? pal.accent : pal.dim
-  bg = filled ? (ishovered(b) ? RGBA(pal.accent, 0.85) : pal.accent) :
-       b.on ? pal.active :
-       ishovered(b) && !b.off ? pal.hover : CLEAR
-  Box(height(24px), padding(filled ? 10px : 7px, 0px), radius(5px), Alignment.Center, background(bg),
-    Row(Alignment.Center, child_gap=4px,
-      (isempty(b.icon) ? () : (Icon(b.icon, size=13px, color=ic),))...,
-      (isempty(b.words) ? () : (ui_label(b.words, 12px; color=fg, weight=(filled || b.on) ? "Semibold" : ""),))...))
-end
-
-cursor(b::ArchButton) = b.off ? :arrow : :hand
-onkey(b::ArchButton, ev::KeyPress{Keys.mouse_left}) = (click_starts!(b, ev); handled)
-onkey(b::ArchButton, ev::KeyRelease{Keys.mouse_left}) = click_ends!(b, ev) do
-  b.off ? handled : act!(b.of, b.action, ev.window)
-end
-
-describe(r::ArchDrawerRow) = begin
-  pal = palette()
-  bg = ishovered(r) ? pal.hover : CLEAR
-  Column(width(grow=GROW), padding(10px, 7px), child_gap=2px, Alignment.Start, background(bg),
-    Row(width(grow=GROW), child_gap=6px, Alignment.Center,
-      (r.dot_color === nothing ? () : (Box(fixed_w(7px), height(7px), radius(4px), background(r.dot_color)),))...,
-      Box(width(grow=GROW), clip=true, ui_label(r.title, 12px; color=pal.ink, weight="Semibold")),
-      (r.line > 0 ? (ui_label("L$(r.line)", 11px; color=pal.dim),) : ())...),
-    (isempty(r.subtitle) ? () :
-      (Box(width(grow=GROW), clip=true,
-           Text(r.subtitle, size=11px, family=sans_font(), color=pal.dim, wrap=WrapMode.words)),))...)
-end
-
-cursor(::ArchDrawerRow) = :hand
-onkey(r::ArchDrawerRow, ev::KeyPress{Keys.mouse_left}) = (click_starts!(r, ev); handled)
-onkey(r::ArchDrawerRow, ev::KeyRelease{Keys.mouse_left}) = click_ends!(r, ev) do
-  v = r.of::ArchView
-  if r.kind === :room && !isempty(r.item_id)
-    v.canvas.selected_kind = :room
-    v.canvas.selected_id = r.item_id
-  end
-  r.line > 0 && jump_to_line!(v, r.line)
-  handled
+"The menu of the kinds of file that the plan exports to, under the toolbar's Export button"
+export_menu!(v::ArchView, w) = begin
+  w === nothing && return v
+  icon_of(fmt) = (i = findfirst(b -> b[1] == fmt, EXPORT_BUTTONS); i === nothing ? "" : EXPORT_BUTTONS[i][2])
+  menu!(w, [icon_of(fmt) => about for (fmt, about) in EXPORT_FORMATS], i -> act!(v, (:export, EXPORT_FORMATS[i][1]), w);
+        anchor=get(v.parts, (:press, (:tool, :export_menu)), w.mouse), wide=190px)
+  v
 end
 
 # --- Key shortcuts on ArchView -----------------------------------------------------------
 
+cmd_only(w) = w !== nothing && (Keys.cmd in w.keys) && !(Keys.opt in w.keys) && !(Keys.ctrl in w.keys)
+
 # Save on ⌘S when ArchView (canvas / 3D / toolbar) has focus.
 onkey(v::ArchView, ev::KeyPress{Keys.s}) = begin
   w = ev.window
-  cmd_only = w !== nothing && (Keys.cmd in w.keys) &&
-             !(Keys.shft in w.keys) && !(Keys.opt in w.keys) && !(Keys.ctrl in w.keys)
-  cmd_only || return nothing
+  (cmd_only(w) && !(Keys.shft in w.keys)) || return nothing
   save_arch!(v)
   handled
 end
 
-# Dismiss open Export menu or Properties inspector on Escape.
+# ⌘Z and ⇧⌘Z in a plan of its own file. A plan in a page leaves them to the page.
+onkey(v::ArchView, ev::KeyPress{Keys.z}) = begin
+  w = ev.window
+  (!v.block_mode && cmd_only(w)) || return nothing
+  step!(v, w, Keys.shft in w.keys ? :redo : :undo)
+  handled
+end
+
+# Close the properties on Escape.
 onkey(v::ArchView, ::KeyPress{Keys.escape}) = begin
-  if v.export_open
-    v.export_open = false
-    return handled
-  elseif v.drawer === :properties
-    select_object!(v, nothing, "")
-    return handled
-  end
-  nothing
+  v.drawer === :properties || return nothing
+  select_object!(v, nothing, "")
+  handled
 end
 
-# --- Toolbar, drawers, 3D pane & main describe -------------------------------------------
+# --- Parts of the panels -----------------------------------------------------------------
 
-deps_notice_bar(v::ArchView) = begin
-  rt_ok, ok_deps = env_status(v)
-  (rt_ok && ok_deps && !v.installing_deps) && return ()
-  pal = palette()
-  warn_bg = dark_theme() ? RGBA(0.32, 0.24, 0.08, 0.9) : colorant"rgb(254,249,231)"
-  warn_fg = dark_theme() ? colorant"rgb(251,191,36)" : colorant"rgb(146,64,14)"
-  if !rt_ok
-    msg = "Node.js or Bun is required to compile ArchLang floor plans."
-    return (Row(width(grow=GROW), height(32px), padding(10px, 0px), child_gap=8px, Alignment.Center,
-                background(warn_bg), border(1px, :solid, pal.line)[:bottom],
-                ui_label(msg, 12px; color=warn_fg)),)
-  end
-  msg = v.installing_deps ? "Installing ArchLang compiler…" :
-        isempty(v.deps_error) ? "ArchLang compiler dependencies are not installed." :
-        "Install failed: $(first(v.deps_error, 80))"
-  (Row(width(grow=GROW), height(34px), padding(10px, 0px), child_gap=8px, Alignment.Center,
-       background(warn_bg), border(1px, :solid, pal.line)[:bottom],
-       Box(width(grow=GROW), clip=true, ui_label(msg, 12px; color=warn_fg)),
-       arch_btn!(v, :install_deps, :install_deps; words="Install ArchLang Compiler", accent=true, off=v.installing_deps)),)
+"Something to click, kept under `key`. `look(hovered)` gives how it shows now."
+press!(look, v::ArchView, key; act=nothing, twice=nothing, tip="", off=false) = begin
+  p = part!(Press, v, (:press, key))
+  p.look, p.act, p.twice, p.tip, p.off = look, act, twice, tip, off
+  p
 end
 
-arch_toolbar(v::ArchView) = begin
+"A panel over the plan, kept under `key`"
+card!(look, v::ArchView, key) = (c = part!(Card, v, (:card, key)); c.look = look; c)
+
+"A button that does `action`"
+doing(v::ArchView, action) = e -> act!(v, action, e.window)
+
+icon_button(v::ArchView, key, icon, tip; act, on=false, off=false, size=16px, color=nothing) =
+  press!(v, key; act=act, tip=tip, off=off) do hovered
+    icon_look(icon; hovered=hovered, on=on, off=off, size=size, color=color)
+  end
+
+"A button of the toolbar with an icon and its name. In a block with little room it has only its icon."
+tool_button(v::ArchView, key, icon, name, tip; act, on=false, off=false, color=nothing, note="", menu=false) =
+  press!(v, (:tool, key); act=act, tip=tip, off=off) do hovered
+    compact(v) ? icon_look(icon; hovered=hovered, on=on, off=off, color=color) :
+      tool_look(icon, name; hovered=hovered, on=on, off=off, color=color, note=note, menu=menu)
+  end
+
+amber() = dark_theme() ? colorant"rgb(245,158,11)" : colorant"rgb(180,83,9)"
+
+"How the plan's checks look: an icon, its colour, and what its tip says"
+checks_look(v::ArchView) = begin
   pal = palette()
   lc = lint_counts(v)
-  lint_words, lint_col = if lc.errors > 0
-    ("✕ $(lc.errors)", pal.removed)
-  elseif lc.warnings > 0
-    ("⚠ $(lc.warnings)", dark_theme() ? colorant"rgb(245,158,11)" : colorant"rgb(180,83,9)")
+  lc.errors > 0 ? ("x-circle", pal.removed, "$(lc.errors) $(lc.errors == 1 ? "error" : "errors")") :
+  lc.warnings > 0 ? ("exclamation-triangle", amber(), "$(lc.warnings) $(lc.warnings == 1 ? "warning" : "warnings")") :
+  ("check2-circle", pal.added, "No problems")
+end
+
+# --- The toolbar -------------------------------------------------------------------------
+
+"""
+What the toolbar shows in the middle of its top row: the file's path, where
+the plan runs up to the window's top, or else nothing. Ladder's top bar or the
+page already names the plan.
+"""
+file_part(v::ArchView, room, ground) = begin
+  e = crumb_editor(v)
+  crumb = e === nothing ? nothing : ask_ladder(L -> L.page_crumb(e, room, ground), nothing)
+  something(crumb, Box())
+end
+
+"The middle of the toolbar's top row, which moves the window where the plan runs up to the window's top"
+grip!(v::ArchView) = begin
+  g = part!(Grip, v, :grip)
+  r = rect(g)
+  g.drags = crumb_editor(v) !== nothing
+  g.inside = file_part(v, r === nothing ? 10_000px : max(r.width - 12px, 0px), panel_colour())
+  g
+end
+
+"A tab of the bar under the plan, which shows the plan in 2D or in 3D"
+tab(v::ArchView, name, mode) =
+  press!(v, (:tab, mode); act=doing(v, (:mode, mode))) do hovered
+    tab_look(name; hovered=hovered, on=v.mode === mode)
+  end
+
+"""
+The plan's tools: its checks, Finish, and Export, which opens a menu of the
+kinds of file. The list of its parts opens and closes from its own title.
+"""
+tools(v::ArchView) = begin
+  icon, colour, said = checks_look(v)
+  lc = lint_counts(v)
+  Any[
+    tool_button(v, :checks, icon, "Checks", "$(said): show them in the list of the plan's parts";
+                act=doing(v, :show_checks), color=colour, note=lc.total > 0 ? string(lc.total) : ""),
+    tool_button(v, :finish, "magic", "Finish", "Let ArchLang add what the plan leaves out";
+                act=doing(v, :finish), off=isempty(strip(v.source))),
+    tool_button(v, :export_menu, "box-arrow-up", "Export", "Export the plan as a file";
+                act=e -> export_menu!(v, e.window), menu=true)]
+end
+
+"The buttons at the right end of the toolbar"
+top_buttons(v::ArchView) = begin
+  out = Any[]
+  push!(out, icon_button(v, :undo, "arrow-counterclockwise", "Undo (⌘Z)"; act=doing(v, :undo), off=!can_undo(v)))
+  push!(out, icon_button(v, :redo, "arrow-clockwise", "Redo (⇧⌘Z)"; act=doing(v, :redo), off=!can_redo(v)))
+  v.block_mode || push!(out, icon_button(v, :save, "save", "Save (⌘S)"; act=doing(v, :save), off=!edited(v)))
+  if v.block_mode
+    push!(out, divider(), icon_button(v, :full, v.full ? "fullscreen-exit" : "arrows-fullscreen",
+                                      v.full ? "Back to the page" : "Fill the window"; act=doing(v, :toggle_full)))
   else
-    ("✓", pal.added)
+    # It's last, as in Ladder's top bar, so its slider opens out to the left and the ladder stays under the mouse
+    l = levels_button(v)
+    l === nothing || push!(out, divider(), l)
   end
-  summary = summary_text(v)
-  roof_btn = needs_3d(v) ? (
-    arch_btn!(v, :roof, :toggle_roof; words="Roof", on=v.show_roof),
-  ) : ()
-  props_btn = has_selection(v) ? (
-    arch_btn!(v, :props, :toggle_properties; words="Props", on=v.drawer === :properties),
-  ) : ()
-  full_btn = v.block_mode ? (
-    arch_btn!(v, :full, :toggle_full; icon=v.full ? "fullscreen-exit" : "arrows-fullscreen"),
-  ) : ()
-  Row(width(grow=GROW), height(TOOLBAR_H), padding(8px, 0px), child_gap=4px, Alignment.Center,
-      background(pal.block), border(1px, :solid, pal.line)[:bottom],
-      arch_btn!(v, :mode_2d, (:mode, :plan2d); words="2D", on=v.mode === :plan2d),
-      arch_btn!(v, :mode_3d, (:mode, :plan3d); words="3D", on=v.mode === :plan3d),
-      roof_btn...,
-      Box(fixed_w(6px)),
-      (isempty(summary) ? () : (ui_label(summary, 12px; color=pal.dim),))...,
-      (v.compiling ? (ui_label("Compiling…", 11px; color=pal.faint),) : ())...,
-      Box(width(grow=GROW)),
-      props_btn...,
-      arch_btn!(v, :lint, :toggle_lint; words=lint_words, on=v.drawer === :lint, badge_color=lint_col),
-      arch_btn!(v, :rooms, :toggle_rooms; words="Rooms", on=v.drawer === :rooms),
-      Box(fixed_w(1px), height(16px), background(pal.line)),
-      arch_btn!(v, :fit, :fit; words="Fit"),
-      arch_btn!(v, :export, :toggle_export; words="Export…", on=v.export_open),
-      full_btn...)
+  out
 end
 
-view_3d_pane(v::ArchView) = begin
-  pal = palette()
-  if v.glb_loading && v.glb_bytes === nothing
-    return Column(width(grow=GROW), height(grow=GROW), justify=Alignment.Center, Alignment.Center, background(surface_back()),
-      Box(padding(12px, 6px), radius(6px), background(pal.block), border(1px, :solid, pal.line),
-          ui_label("Generating 3D model…", 12px; color=pal.dim)))
+"""
+Does the toolbar go along all of the window's top? It does when the plan runs
+up to the window's top, as then it holds the file's path and lies beside the
+window's own buttons. Otherwise it's only as wide as its buttons, at the top right.
+"""
+wide_bar(v::ArchView) = crumb_editor(v) !== nothing
+
+"""
+The toolbar over the plan, in one row: the plan's tools, then its buttons. At
+the top right it's as tall as the bar at the bottom.
+"""
+ribbon(v::ArchView) = begin
+  wide_bar(v) || return card!(v, :ribbon) do
+    Row(height(38px), panel_look(panel_round(v))..., padding(5px, 0px), child_gap=2px, Alignment.Center,
+      tools(v)..., divider(), top_buttons(v)...)
   end
-  if !isempty(v.glb_error) && v.glb_bytes === nothing
-    return Column(width(grow=GROW), height(grow=GROW), justify=Alignment.Center, Alignment.Center, child_gap=8px,
-      padding(16px, 16px), background(surface_back()),
-      ui_label("3D preview unavailable", 13px; color=pal.ink, weight="Semibold"),
-      Box(width(preferred=320px), Text(v.glb_error, size=12px, family=sans_font(), color=pal.dim, wrap=WrapMode.words)),
-      arch_btn!(v, :retry_3d, :retry_3d; words="Retry 3D"))
+  # The window's own buttons can lie over the left end of the top row, and then the tabs start after them
+  corner = max(corner_room(v) - ribbon_inset(v) - 2px, 0px)
+  # Beside the window's buttons, the room over the top row puts the row's middle in line with their middle
+  line = button_line(v)
+  side = tab_room(v)
+  over = line === nothing ? (side == 3px ? 2px : 6px) : max(line - panel_gap(v) - 1px - RIBBON_ROW / 2, 0px)
+  top = Row(width(grow=GROW), padding(0px, side, 0px, side), child_gap=2px, Alignment.Center,
+    (corner > 0px ? (Box(width(corner), height(RIBBON_ROW)),) : ())...,
+    tools(v)...,
+    grip!(v),
+    top_buttons(v)...)
+  card!(v, :ribbon) do
+    # Its top corners are in the top corners of the view
+    Column(width(grow=GROW), panel_look((corner_round(v, 1), corner_round(v, 2), panel_round(v), panel_round(v)))...,
+           padding(over, 0px), Alignment.Start, top)
   end
-  if v.glb_bytes === nothing
-    return Column(width(grow=GROW), height(grow=GROW), justify=Alignment.Center, Alignment.Center, background(surface_back()),
-      ui_label("Switch to 3D with a valid plan to preview.", 12px; color=pal.dim))
-  end
-  stage = ensure_stage3d!(v)
-  isempty(v.glb_error) && return stage
-  warn_bg = dark_theme() ? RGBA(0.32, 0.24, 0.08, 0.9) : colorant"rgb(254,249,231)"
-  warn_fg = dark_theme() ? colorant"rgb(251,191,36)" : colorant"rgb(146,64,14)"
-  Column(width(grow=GROW), height(grow=GROW), Alignment.Start,
-    Row(width(grow=GROW), height(32px), padding(10px, 0px), child_gap=8px, Alignment.Center,
-        background(warn_bg), border(1px, :solid, pal.line)[:bottom],
-        Box(width(grow=GROW), clip=true, ui_label("3D update failed: $(first(v.glb_error, 80))", 12px; color=warn_fg)),
-        arch_btn!(v, :retry_3d, :retry_3d; words="Retry 3D")),
-    Box(width(grow=GROW), height(grow=GROW), stage))
 end
 
-drawer_pane(v::ArchView) = begin
-  v.drawer === :none && return ()
-  if v.drawer === :properties
-    errored = v.result !== nothing && !v.result.ok
-    return (build_properties_drawer(v, v.source, active_result(v), v.canvas.selected_kind, v.canvas.selected_id,
-                                    action -> act!(v, action), (make, key) -> part!(make, v, key);
-                                    errored=errored),)
-  end
+# --- What went wrong, under the toolbar ---------------------------------------------------
+
+"A bar under the toolbar that says what's wrong, in red, or in amber when it's only a warning, with buttons"
+said_bar(v::ArchView, key, words; warn=false, buttons=()) = begin
   pal = palette()
-  scroll = part!(() -> Scroll(width(grow=GROW), height(grow=GROW)), v, (:drawer_scroll, v.drawer))
+  d = dark_theme()
+  bg = warn ? (d ? RGBA(0.32, 0.24, 0.08, 0.95) : colorant"rgb(254,249,231)") : (d ? colorant"rgb(92,44,44)" : colorant"rgb(253,232,230)")
+  edge = warn ? (d ? colorant"rgb(120,90,30)" : colorant"rgb(240,214,150)") : (d ? colorant"rgb(140,66,66)" : colorant"rgb(240,170,160)")
+  bar = card!(v, key) do
+    Row(width(grow=GROW), padding(12px, 8px), child_gap=10px, radius(8px), background(bg), border(1px, :solid, edge), Alignment.Center,
+      Box(width(grow=GROW), Alignment.Start, Text(String(words), size=12px, family=sans_font(), color=pal.ink, wrap=WrapMode.words)),
+      buttons...)
+  end
+  Row(width(grow=GROW), justify=Alignment.Center, Box(width(max=720px), bar))
+end
+
+"The bars that say what's wrong: no compiler, an error in the plan, or a 3D model that couldn't be remade"
+notices(v::ArchView) = begin
+  out = Any[]
+  rt_ok, deps_ok = env_status(v)
+  if !rt_ok
+    push!(out, said_bar(v, :no_runtime, "Node.js or Bun is needed to compile ArchLang floor plans."; warn=true))
+  elseif !deps_ok || v.installing_deps
+    words = v.installing_deps ? "Installing the ArchLang compiler…" :
+            isempty(v.deps_error) ? "The ArchLang compiler isn't installed." : "The install failed: $(first(v.deps_error, 120))"
+    install = press!(v, :install_deps; act=doing(v, :install_deps), off=v.installing_deps) do hovered
+      word_look("Install ArchLang Compiler"; hovered=hovered, strong=true, off=v.installing_deps)
+    end
+    push!(out, said_bar(v, :no_compiler, words; warn=true, buttons=(install,)))
+  end
+  res = v.result
+  if res !== nothing && !res.ok && !isempty(v.error_msg)
+    i = findfirst(d -> d.severity === :error, res.diagnostics)
+    line = i === nothing ? 0 : res.diagnostics[i].line
+    words = line > 0 ? "Line $(line): $(v.error_msg)" : v.error_msg
+    go = line > 0 ? (press!(v, :error_line; act=doing(v, (:jump_line, line)), tip="Show line $(line) in the code") do hovered
+      word_look("Show"; hovered=hovered)
+    end,) : ()
+    push!(out, said_bar(v, :plan_error, words; buttons=go))
+  end
+  if needs_3d(v) && !isempty(v.glb_error) && v.glb_bytes !== nothing
+    retry = press!(v, :retry_3d_bar; act=doing(v, :retry_3d)) do hovered
+      word_look("Try Again"; hovered=hovered)
+    end
+    push!(out, said_bar(v, :glb_error, "The 3D model couldn't be updated: $(first(v.glb_error, 120))"; warn=true, buttons=(retry,)))
+  end
+  out
+end
+
+"What the 3D view is waiting for, in a chip under the toolbar, as SolidCraft's section chip"
+state_chip(v::ArchView) = begin
+  needs_3d(v) && v.glb_bytes === nothing || return ()
+  pal = palette()
+  words, retry = if v.glb_loading
+    ("Making the 3D model…", false)
+  elseif !isempty(v.glb_error)
+    ("No 3D model: $(first(v.glb_error, 80))", true)
+  elseif v.result !== nothing && !v.result.ok
+    ("Fix the plan's errors to see it in 3D.", false)
+  else
+    ("No 3D model yet.", false)
+  end
+  again = retry ? (press!(v, :retry_3d; act=doing(v, :retry_3d)) do hovered
+    word_look("Try Again"; hovered=hovered)
+  end,) : ()
+  (card!(v, :state_chip) do
+    Row(height(36px), padding(0px, retry ? 4px : 14px, 0px, 14px), child_gap=8px, Alignment.Center, panel_look(18px)...,
+      Box(ui_label(words, 12px; color=pal.dim)), again...)
+  end,)
+end
+
+# --- The list of the plan's parts --------------------------------------------------------
+
+"A folder of the list, with how many things it has. A click opens or closes it."
+folder(v::ArchView, name, count, icon; color=nothing) =
+  press!(v, (:folder, name); act=doing(v, (:fold, name))) do hovered
+    pal = palette()
+    open = !(name in v.closed)
+    Row(width(grow=GROW), height(ROW_H), padding(0px, 8px, 0px, 8px), radius(5px), child_gap=7px, Alignment.Center,
+        background(hovered ? pal.hover : CLEAR),
+      Icon(open ? "chevron-down" : "chevron-right", size=10px, color=pal.dim),
+      Icon(icon, size=14px, color=something(color, pal.dim)),
+      Box(ui_label("$(name) ($(count))", 12.5px; color=pal.ink)),
+      Box(width(grow=GROW)))
+  end
+
+"The eye at the end of a line of the list, which shows and hides what the line names: a click does `action`"
+eye(v::ArchView, key, shown, action) =
+  press!(v, (:eye, key); act=doing(v, action), tip=shown ? "Hide" : "Show") do hovered
+    pal = palette()
+    Box(width(22px), height(22px), radius(5px), Alignment.Center, justify=Alignment.Center,
+        background(hovered ? pal.active : CLEAR),
+      Icon(shown ? "eye" : "eye-slash", size=14px, color=shown ? pal.ink : faded(pal.dim, 0.7)))
+  end
+
+"""
+A line of the list. A click does `act`, two do `twice`. With `eye`, it has an
+eye at its end. A line in a folder (`depth` 1) is a step further in than the
+folder's line, and a line of its own (`depth` 0) has its icon under the folders' icons.
+"""
+part_row(v::ArchView, key, icon, name; note="", on=false, act=nothing, twice=nothing, tip="", color=nothing, dim=false, eye=nothing, depth=1) =
+  press!(v, (:row, key); act=act, twice=twice, tip=tip) do hovered
+    pal = palette()
+    Row(width(grow=GROW), height(ROW_H), padding(0px, eye === nothing ? 8px : 4px, 0px, 25px + 17px * depth), radius(5px), child_gap=7px, Alignment.Center,
+        background(on ? pal.active : hovered ? pal.hover : CLEAR),
+      Icon(icon, size=14px, color=something(color, dim ? faded(pal.dim, 0.7) : pal.dim)),
+      Box(width(grow=GROW), clip_x=true, Alignment.Start, ui_label(name, 12.5px; color=dim ? pal.dim : pal.ink)),
+      (isempty(note) ? () : (Box(ui_label(note, 11.5px; color=pal.dim)),))...,
+      (eye === nothing ? () : (eye,))...)
+  end
+
+"The lines of the list: a folder for each kind of part, and one for the plan's checks"
+browser_rows(v::ArchView) = begin
+  pal = palette()
   rows = Any[]
-  if v.drawer === :lint
-    diags = v.result === nothing ? LintIssue[] : v.result.diagnostics
+  res = active_result(v)
+  on(kind, id) = v.canvas.selected_kind === kind && v.canvas.selected_id == id
+  pick(kind, id) = doing(v, (:select, kind, id))
+  jump(line) = line > 0 ? doing(v, (:jump_line, line)) : nothing
+  add(name, icon, items, line_of) = begin
+    isempty(items) && return
+    push!(rows, folder(v, name, length(items), icon))
+    name in v.closed && return
+    for it in items
+      push!(rows, line_of(it))
+    end
+  end
+  if res !== nothing
+    add("Rooms", "bounding-box", res.rooms, r -> part_row(v, (:room, r.id), "square", isempty(r.label) ? r.id : r.label;
+      note="$(round(r.area_m2; digits=1)) m²", on=on(:room, r.id), act=pick(:room, r.id), twice=jump(r.line)))
+    kind_of(o) = (k = lowercase(o.kind); k == "door" ? :door : k == "window" ? :window : :opening)
+    for (name, icon, kind) in (("Doors", "door-open", :door), ("Windows", "window", :window), ("Openings", "border-outer", :opening))
+      add(name, icon, filter(o -> kind_of(o) === kind, res.openings), o -> part_row(v, (kind, o.id), icon, humanize_name(o.id);
+        note=format_dim_human(o.width), on=on(kind, o.id), act=pick(kind, o.id), twice=jump(o.line)))
+    end
+    add("Furniture", "lamp", res.furniture, f -> part_row(v, (:furniture, f.id), "lamp", humanize_name(isempty(f.category) ? f.id : f.category);
+      note=f.room, on=on(:furniture, f.id), act=pick(:furniture, f.id), twice=jump(f.line)))
+    add("Walls", "bricks", res.walls, w -> part_row(v, (:wall, w.id), "bricks", humanize_name(isempty(w.id) ? w.category : w.id);
+      note=w.thickness > 0 ? "$(round(Int, w.thickness)) mm" : "", on=on(:wall, w.id), act=pick(:wall, w.id), twice=jump(w.line)))
+    # The roof shows only in 3D, and only while its eye is open
+    push!(rows, part_row(v, :roof, "house", "Roof"; dim=!v.show_roof, depth=0,
+                         tip=needs_3d(v) ? "" : "The roof shows in 3D",
+                         eye=eye(v, :roof, v.show_roof, :toggle_roof)))
+  end
+  diags = v.result === nothing ? LintIssue[] : v.result.diagnostics
+  icon, colour, _ = checks_look(v)
+  push!(rows, folder(v, "Checks", length(diags), icon; color=colour))
+  if !("Checks" in v.closed)
     if isempty(diags)
-      push!(rows, Box(padding(12px, 12px), ui_label("No lint issues.", 12px; color=pal.added)))
+      push!(rows, part_row(v, (:check, 0), "check2", "No problems"; dim=true))
     else
       for (i, d) in enumerate(diags)
-        col = d.severity === :error ? pal.removed :
-              d.severity === :warning ? (dark_theme() ? colorant"rgb(245,158,11)" : colorant"rgb(180,83,9)") :
-              pal.accent
-        sub = isempty(d.hint) ? d.message : "$(d.message) — $(d.hint)"
-        row = part!(() -> ArchDrawerRow(of=v), v, (:lint_row, i))
-        row.kind, row.line, row.item_id = :lint, d.line, ""
-        row.title = isempty(d.code) ? uppercase(String(d.severity)) : d.code
-        row.subtitle = sub
-        row.dot_color = col
-        push!(rows, row)
-      end
-    end
-  elseif v.drawer === :rooms
-    res = active_result(v)
-    rooms = res === nothing ? RoomInfo[] : res.rooms
-    if isempty(rooms)
-      push!(rows, Box(padding(12px, 12px), ui_label("No rooms found.", 12px; color=pal.dim)))
-    else
-      for (i, r) in enumerate(rooms)
-        name = isempty(r.label) ? r.id : r.label
-        dims = "$(format_dim_human(r.w)) × $(format_dim_human(r.h)) · $(round(r.area_m2; digits=1)) m²"
-        extras = "$(r.doors)d · $(r.windows)w"
-        row = part!(() -> ArchDrawerRow(of=v), v, (:room_row, i))
-        row.kind, row.line, row.item_id = :room, r.line, r.id
-        row.title = name
-        row.subtitle = "$(dims) · $(extras)"
-        row.dot_color = v.canvas.selected_id == r.id ? pal.accent : pal.marker
-        push!(rows, row)
+        col = d.severity === :error ? pal.removed : d.severity === :warning ? amber() : pal.accent
+        ic = d.severity === :error ? "x-circle" : d.severity === :warning ? "exclamation-triangle" : "info-circle"
+        # A click shows its toast again, which says all of it. Two go to its line.
+        tip = d.line > 0 ? "Double-click to go to line $(d.line)" : ""
+        push!(rows, part_row(v, (:check, i), ic, d.message; note=d.line > 0 ? "L$(d.line)" : "", tip=tip, color=col,
+                             act=_ -> (show_check!(v, d); nothing), twice=jump(d.line)))
       end
     end
   end
-  title = v.drawer === :lint ? "Diagnostics" : "Rooms"
-  (Column(fixed_w(DRAWER_W), height(grow=GROW), Alignment.Start, background(pal.panel),
-          border(1px, :solid, pal.line)[:left],
-          Row(width(grow=GROW), height(30px), padding(10px, 0px), Alignment.Center,
-              border(1px, :solid, pal.line)[:bottom],
-              ui_label(title, 12px; color=pal.dim, weight="Semibold")),
-          reuse!(scroll, Column(width(grow=GROW), Alignment.Start, rows...))),)
+  rows
 end
 
-export_overlay(v::ArchView) = begin
-  v.export_open || return ()
+"""
+The list of the plan's parts, at the left, as SolidCraft's browser. Its title
+opens and closes it, so a closed list is just its title.
+"""
+browser(v::ArchView) = begin
+  open = browsing(v)
   pal = palette()
-  items = [arch_btn!(v, (:exp, fmt), (:export, fmt); words=lbl) for (fmt, lbl) in EXPORT_FORMATS]
-  (Row(width(grow=GROW), padding(8px, 6px), justify=Alignment.End, Alignment.Start,
-       Column(fixed_w(150px), padding(6px, 6px), child_gap=2px, Alignment.Start,
-              background(pal.float), radius(7px), border(1px, :solid, pal.line),
-              shadow(0, 6, 18, RGBA(0, 0, 0, dark_theme() ? 0.4 : 0.16)),
-              items...)),)
+  res = active_result(v)
+  area = res === nothing || !res.ok ? "" : "$(round(res.total_area_m2; digits=1)) m²"
+  title = press!(v, :browser_title; act=doing(v, :toggle_browser), tip=open ? "Hide the list" : "Show the list") do hovered
+    Row(width(grow=GROW), height(36px), padding(12px, 0px), child_gap=7px, Alignment.Center,
+        (open ? (border(1px, :solid, faded(pal.line, 0.7))[:bottom],) : ())...,
+      Icon(open ? "chevron-down" : "chevron-right", size=10px, color=hovered ? pal.ink : pal.dim),
+      Box(ui_label("Plan", 13px; color=pal.ink, weight="Semibold")),
+      Box(width(grow=GROW)),
+      (isempty(area) ? () : (Box(ui_label(area, 11.5px; color=pal.dim)),))...)
+  end
+  open || return (card!(v, :browser) do
+    Column(width(BROWSER_W), panel_look(panel_round(v))..., Alignment.Start, title)
+  end,)
+  # A long list scrolls in the room over the buttons at the bottom, and under the toolbar when that's along the top
+  box = rect(v)
+  top, _, bottom, _ = panel_insets(v)
+  wide_bar(v) || (top = 0.0)
+  room = box === nothing ? 400.0 : max(120.0, pxf(box.height) - top - bottom - 36.0 - 2 * pxf(panel_gap(v)))
+  rows = browser_rows(v)
+  (card!(v, :browser) do
+    Column(width(BROWSER_W), panel_look(panel_round(v))..., clip=true, Alignment.Start, title,
+      Scroll(width(grow=GROW), height(max=px(room)), key=:browser_rows,
+        Column(width(grow=GROW), padding(4px), Alignment.Start, rows...)))
+  end,)
 end
+
+# --- The properties at the right, and the buttons at the bottom --------------------------
+
+"The properties of what's selected, in a panel at the right, as SolidCraft's forms"
+side(v::ArchView) = begin
+  v.drawer === :properties || return ()
+  errored = v.result !== nothing && !v.result.ok
+  box = rect(v)
+  top, _, bottom, _ = panel_insets(v)
+  room = box === nothing ? 600.0 : max(160.0, pxf(box.height) - top - bottom - 2 * pxf(panel_gap(v)))
+  (card!(v, :side) do
+    build_properties_drawer(v, v.source, active_result(v), v.canvas.selected_kind, v.canvas.selected_id,
+                            action -> act!(v, action), (make, key) -> part!(make, v, key);
+                            errored=errored, corners=panel_round(v), tall=px(room))
+  end,)
+end
+
+"A button of the bar at the bottom that sees the 3D model from one side"
+side_view(v::ArchView, name, turn, tilt) =
+  press!(v, (:view, name); act=doing(v, (:look, turn, tilt)), tip="Look from the $(lowercase(name))") do hovered
+    pal = palette()
+    Box(height(28px), padding(8px, 0px), radius(6px), Alignment.Center, background(hovered ? pal.hover : CLEAR),
+      ui_label(name, 11.5px; color=pal.dim))
+  end
+
+"The bar under the plan, which chooses how it's seen: in 2D or 3D, and how near and from where"
+views(v::ArchView) = card!(v, :views) do
+  pal = palette()
+  how = needs_3d(v) ? (
+    icon_button(v, :home, "house", "The first view"; act=doing(v, :home)),
+    Box(width(1px), height(20px), background(pal.line)),
+    (side_view(v, name, turn, tilt) for (name, turn, tilt) in SIDES_3D)...,
+  ) : (
+    icon_button(v, :zoom_out, "zoom-out", "Smaller"; act=doing(v, :zoom_out)),
+    icon_button(v, :zoom_in, "zoom-in", "Bigger"; act=doing(v, :zoom_in)),
+  )
+  Row(height(38px), panel_look(panel_round(v))..., padding(5px, 0px), child_gap=2px, Alignment.Center,
+    tab(v, "2D", :plan2d), tab(v, "3D", :plan3d),
+    Box(width(1px), height(20px), background(pal.line)),
+    icon_button(v, :fit, "fullscreen", needs_3d(v) ? "Show all of the plan" : "Fill the view with the paper"; act=doing(v, :fit)), how...)
+end
+
+# --- The view ----------------------------------------------------------------------------
+
+"The 3D model, or an empty view while there's none: the chip under the toolbar says why"
+scene_3d(v::ArchView) =
+  v.glb_bytes === nothing ? Box(width(grow=GROW), height(grow=GROW), background(surface_back())) : ensure_stage3d!(v)
+
+busy(v::ArchView) = v.compiling || v.glb_loading || v.installing_deps || v.exporting > 0 || v.pending_compile_at > 0.0
 
 describe(v::ArchView) = begin
   wire_canvas!(v)
-  if v.compiling || v.glb_loading || v.installing_deps || v.exporting > 0 || v.pending_compile_at > 0.0
-    window_of(v) !== nothing && redraw_in!(v, 0.05)
-  end
+  light_pointed!(v)
+  busy(v) && window_of(v) !== nothing && redraw_in!(v, 0.05)
   pal = palette()
-  main_pane = v.mode === :plan3d ? view_3d_pane(v) : v.canvas
-
-  body = Stack(width(grow=GROW), height(grow=GROW), Alignment.Start,
-    Row(width(grow=GROW), height(grow=GROW), Alignment.Start,
-        Box(width(grow=GROW), height(grow=GROW), main_pane),
-        drawer_pane(v)...),
-    export_overlay(v)...)
-
-  h = (v.block_mode && !v.full) ? height(v.tall) : height(grow=GROW)
-  frame_attrs = (v.block_mode && !v.full) ? (radius(BLOCK_ROUND), border(1px, :solid, pal.line)) : ()
-  Column(width(grow=GROW), h, Alignment.Start, clip=true, background(surface_back()), frame_attrs...,
-         arch_toolbar(v),
-         deps_notice_bar(v)...,
-         body)
+  # The 3D model fits in the room that the panels leave, as they were in the last frame. The 2D paper fills the view.
+  v.canvas.insets = panel_insets(v)
+  box = rect(v)
+  box === nothing || (v.parts[:size] = (pxf(box.width), pxf(box.height)))
+  gap = panel_gap(v)
+  # A block in a page has a round border. The 3D model's viewer draws its own there.
+  framed = v.mode === :plan3d && v.glb_bytes !== nothing
+  inside = (v.block_mode && !v.full) ? (height(v.tall), radius(BLOCK_ROUND), (framed ? () : (border(1px, :solid, pal.line),))...) : (height(grow=GROW),)
+  bottom = Row(width(grow=GROW), justify=Alignment.Center, views(v))
+  panels = if wide_bar(v)
+    Column(width(grow=GROW), height(grow=GROW), padding(gap), child_gap=gap, Alignment.Start,
+      ribbon(v),
+      notices(v)...,
+      Row(width(grow=GROW), height(grow=GROW), Alignment.Start, child_gap=gap,
+        browser(v)...,
+        Row(width(grow=GROW), justify=Alignment.Center, state_chip(v)...),
+        side(v)...),
+      bottom)
+  else
+    # The list at the top left, the toolbar at the top right with the properties under it, and what's wrong between
+    Column(width(grow=GROW), height(grow=GROW), padding(gap), child_gap=gap, Alignment.Start,
+      Row(width(grow=GROW), height(grow=GROW), Alignment.Start, child_gap=gap,
+        browser(v)...,
+        Column(width(grow=GROW), child_gap=gap, Alignment.Center, notices(v)..., state_chip(v)...),
+        Column(child_gap=gap, Alignment.End, ribbon(v), side(v)...)),
+      bottom)
+  end
+  Stack(width(grow=GROW), inside..., Alignment.Start, clip=true, background(surface_back()),
+    Box(width(grow=GROW), height(grow=GROW), v.mode === :plan3d ? scene_3d(v) : v.canvas),
+    panels)
 end
 
-export COMPILE_DEBOUNCE_SEC, EXPORT_FORMATS, ArchView, ArchButton, ArchDrawerRow,
-       wire_canvas!, active_result, needs_3d, edited, summary_text, lint_counts,
-       has_selection, select_object!, apply_inspector_edit!,
+export COMPILE_DEBOUNCE_SEC, EXPORT_FORMATS, EXPORT_BUTTONS, ArchView,
+       wire_canvas!, active_result, needs_3d, edited, summary_text, lint_counts, tell_checks!,
+       has_selection, select_object!, apply_inspector_edit!, pointed, made_for,
        set_source!, save_file!, save_arch!, reload_file!, set_mode!, jump_to_line!,
-       export_plan!, start_install_deps!, tick!, act!
+       export_plan!, start_install_deps!, tick!, act!,
+       compact, browsing, show_checks!, can_undo, can_redo, step!, finish_plan!, panel_insets, crumb_editor

@@ -7,7 +7,7 @@
 @use "./syntax" archlang_language
 @use "./host" LADDER set_ladder! has_ladder ladder palette surface_back ui_label host_editor rasterize_svg forget_svg! notify_news! notify_toast!
 @use "./canvas" svg_cache_dir format_dim_human
-@use "./arch_view" ArchView active_result edited set_source! save_file! reload_file! export_plan! tick!
+@use "./arch_view" ArchView active_result edited set_source! save_file! reload_file! export_plan! tick! show_checks!
 
 const ArchFile = Union{FS.File{:arch}, FS.File{:ARCH}}
 
@@ -676,7 +676,7 @@ export_arch!(e, format::ArchExportFormat) = begin
   outpath
 end
 
-"Open the Lint drawer on the active ArchLang floor plan and refresh compilation."
+"Show the checks of the active ArchLang floor plan in its list of parts, and compile it again."
 lint_arch!(e) = begin
   L = ladder()
   b = e.buf
@@ -685,7 +685,7 @@ lint_arch!(e) = begin
   end
   v = active_arch_view(e)
   v === nothing && error("No ArchLang floor plan is active.")
-  v.drawer = :lint
+  show_checks!(v)
   set_source!(v, v.source; immediate=true, from_disk=!edited(v))
   v
 end
@@ -831,6 +831,8 @@ install_methods!(L::Module) = begin
     $L.works_here(e, ::Val{:lint_arch}) = has_active_arch(e)
     $L.works_here(e, ::Val{:finish_arch}) = has_active_arch(e)
   end)
+  # The plan runs up to the window's top, with the file's path in its toolbar, as a SolidCraft design does
+  isdefined(L, :crumb_in_page) && Core.eval(@__MODULE__, :($L.crumb_in_page(e, ::ArchFile) = true))
   # General FS.File extension hooks (Ladder >= 0.7.1)
   isdefined(L, :has_file_view) && Core.eval(@__MODULE__, :($L.has_file_view(::ArchFile) = true))
   isdefined(L, :file_view_label) && Core.eval(@__MODULE__, :($L.file_view_label(::ArchFile) = "the floor plan for the file"))
@@ -854,7 +856,7 @@ register_runtime!(L::Module) = begin
   L.add_command!(export_arch!; name=:export_arch, group=group,
                  title="Export the active ArchLang floor plan (SVG, DXF, PDF, PNG, or GLB)")
   L.add_command!(lint_arch!; name=:lint_arch, group=group,
-                 title="Run ArchLang lint diagnostics and open the Lint drawer")
+                 title="Run ArchLang lint diagnostics and show them in the plan's list")
   L.add_command!(finish_arch!; name=:finish_arch, group=group,
                  title="Auto-finish the active ArchLang floor plan (walls, doors, windows)")
   L.add_command!(new_floor_plan!; name=:new_floor_plan, group=group,

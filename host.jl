@@ -86,6 +86,13 @@ notify_toast!(key, title::AbstractString, words::AbstractString=""; kind::Symbol
   nothing
 end
 
+"Close the toast about `key`, in the window of `in_window`, or in every window when it's nothing"
+notify_untoast!(key; in_window=nothing) = begin
+  has_ladder() || return nothing
+  try ladder().untoast!(key; in_window=in_window) catch end
+  nothing
+end
+
 "Open a macOS `NSSavePanel` with `default_name`; returns `nothing` in headless runs or on cancel."
 choose_save_path(w, default_name::AbstractString; dir::AbstractString="") = begin
   (Sys.isapple() && w !== nothing && hasproperty(w, :glfw) && !isempty(w.glfw)) || return nothing
@@ -155,5 +162,5 @@ end
 
 export LADDER, set_ladder!, has_ladder, ladder, FALLBACK_PALETTE,
        palette, dark_theme, surface_back, sans_font, mono_font, ui_label,
-       host_editor, rasterize_svg, forget_svg!, notify_news!, notify_toast!, choose_save_path,
+       host_editor, rasterize_svg, forget_svg!, notify_news!, notify_toast!, notify_untoast!, choose_save_path,
        save_host_page!, toggle_fullscreen!, export_png_fallback

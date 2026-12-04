@@ -65,6 +65,8 @@ end
   zoom::Float64 = 1.0
   fit::Bool = true
   last_box::NTuple{4,Float64} = (0.0, 0.0, 0.0, 0.0)
+  # How much of the view the panels over it cover, from its top, right, bottom and left: the 3D model fits in what's left
+  insets::NTuple{4,Float64} = (0.0, 0.0, 0.0, 0.0)
   selected_id::String = ""
   selected_kind::Union{Nothing,Symbol} = nothing
   hover_item::Any = nothing
@@ -156,25 +158,33 @@ effective_view_box(res::Union{Nothing,PlanResult}) = begin
   (0.0, 0.0, 1000.0, 1000.0)
 end
 
-"Compute `(scale, ox, oy)` centring SVG `view_box = (vx, vy, vw, vh)` inside `(rw, rh)` with padding."
-fit_transform(vb::NTuple{4,Float64}, rw::Real, rh::Real; pad::Real=FIT_PADDING) = begin
+"""
+Compute `(scale, ox, oy)` centring SVG `view_box = (vx, vy, vw, vh)` inside `(rw, rh)` with padding.
+With `shorter`, it fits along the shorter side of `(rw, rh)`: in a wide view the paper is as tall as the view.
+Then the paper can go past the longer side's edges, where it doesn't show.
+"""
+fit_transform(vb::NTuple{4,Float64}, rw::Real, rh::Real; pad::Real=FIT_PADDING, shorter::Bool=false) = begin
   vx, vy, vw, vh = vb
   w = max(1.0, Float64(rw))
   h = max(1.0, Float64(rh))
   avail_w = max(1.0, w - 2.0 * Float64(pad))
   avail_h = max(1.0, h - 2.0 * Float64(pad))
-  scale = (vw > 0.0 && vh > 0.0) ? min(avail_w / vw, avail_h / vh) : 1.0
+  scale = !(vw > 0.0 && vh > 0.0) ? 1.0 :
+          shorter ? (w >= h ? avail_h / vh : avail_w / vw) :
+          min(avail_w / vw, avail_h / vh)
   ox = (w - vw * scale) / 2.0 - vx * scale
   oy = (h - vh * scale) / 2.0 - vy * scale
   (scale, ox, oy)
 end
 
 canvas_transform(c::ArchCanvas) = begin
-  rx, ry, rw, rh = c.last_box
-  w = rw > 0.0 ? rw : 800.0
-  h = rh > 0.0 ? rh : 600.0
+  bx, by, bw, bh = c.last_box
+  bw = bw > 0.0 ? bw : 800.0
+  bh = bh > 0.0 ? bh : 600.0
+  # The paper fits along the view's shorter side, and the panels lie over it
+  rx, ry, w, h = bx, by, bw, bh
   vb = effective_view_box(c.result)
-  base_scale, base_ox, base_oy = fit_transform(vb, w, h)
+  base_scale, base_ox, base_oy = fit_transform(vb, w, h; pad=0.0, shorter=true)
   z = c.fit ? 1.0 : clamp(c.zoom, MIN_ZOOM, MAX_ZOOM)
   px0 = c.fit ? 0.0 : c.pan_x
   py0 = c.fit ? 0.0 : c.pan_y
@@ -869,5 +879,5 @@ end
 export svg_cache_dir, SVG_BUCKETS, MAX_SVG_CACHE, HANDLE_HIT_PX, RoomHandle, EdgeDrag, ArchCanvas,
        bucket_side, ensure_svg_file!, svg_image_key, set_canvas_result!, effective_view_box, fit_transform,
        canvas_transform, plan_to_screen, screen_to_plan, fit_view!, zoom_at!,
-       room_handles, hit_handle, hit_element, format_dim_human, hover_badge_text,
+       room_handles, hit_handle, hit_element, format_dim_human, humanize_name, hover_badge_text,
        begin_drag!, update_drag!, finish_drag!, pointer_down!, pointer_move!, pointer_up!

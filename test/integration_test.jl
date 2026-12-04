@@ -14,7 +14,7 @@
 @use "../engine" => ArchEngine
 @use "../canvas" svg_cache_dir
 @use "../model" RoomInfo PlanResult
-@use "../arch_view" set_source! set_mode! jump_to_line! tick! save_arch!
+@use "../arch_view" set_source! set_mode! jump_to_line! tick! save_arch! browsing
 
 const ARCHLANG_DIR = normpath(joinpath(@__DIR__, ".."))
 
@@ -409,10 +409,10 @@ plan "RoughBlock" {
       @test K.works_here(e, Val(:lint_arch))
       @test K.works_here(e, Val(:finish_arch))
 
-      # lint_arch! opens the Lint drawer and compiles
+      # lint_arch! shows the checks in the list of the plan's parts and compiles
       v = ArchLang.lint_arch!(e)
       @test v isa ArchLang.ArchView
-      @test v.drawer === :lint
+      @test browsing(v) && !("Checks" in v.closed)
       @test wait_for(() -> v.result !== nothing && v.result.ok; on_tick=() -> K.EACH_FRAME[:archlang](e))
 
       # export_arch! exports SVG and GLB beside the .arch file
@@ -507,13 +507,13 @@ plan "Rough" {
       @test node_v2 !== nothing
       @test !isempty(notes_v2) && occursin("m²", notes_v2[1])
 
-      # lint_arch! from .arch :text view switches to :file view so user sees the Lint drawer
+      # lint_arch! from .arch :text view switches to :file view so user sees the checks
       K.open!(e, valid_prev_path)
       K.file_level!(e, :text)
       @test e.buf.view == :text
       v_linted = ArchLang.lint_arch!(e)
       @test e.buf.view == :file
-      @test v_linted.drawer === :lint
+      @test browsing(v_linted) && !("Checks" in v_linted.closed)
 
       # Re-entrant install_archlang_compiler! guard does not overwrite pending result or start twice
       prev_active = ArchViewIntegration.CMD_DEPS_ACTIVE[]
