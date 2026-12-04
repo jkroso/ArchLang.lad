@@ -1,12 +1,12 @@
 @use "github.com/jkroso/Prospects.jl" @def
-@use "github.com/jkroso/MiniFB.jl" KeyPress KeyRelease MouseMove Keys onkey onmouse
-@use "github.com/jkroso/UI.jl" Box Stack Column Row Scroll Text Icon SemanticUI GrowType Alignment WrapMode width height padding background border radius shadow px describe focus handled hittest window_of rect ishovered cursor redraw_in! reuse! scroll_into_view! click_starts! click_ends! STLViewer show!
+@use "github.com/jkroso/MiniFB.jl" KeyPress KeyRelease Keys onkey
+@use "github.com/jkroso/UI.jl" Box Stack Column Row Scroll Text Icon SemanticUI GrowType Alignment WrapMode width height padding background border radius shadow px describe handled window_of ishovered cursor redraw_in! reuse! click_starts! click_ends! STLViewer show!
 @use SHA: sha256
 @use Colors: @colorant_str, RGBA
 @use "./model" RoomInfo LintIssue PlanResult
 @use "./engine" compile_sync export_file_sync request_compile! request_glb! install_deps_async! deps_installed find_js_runtime
 @use "./canvas" ArchCanvas fit_view! set_canvas_result! format_dim_human
-@use "./host" has_ladder ladder palette dark_theme surface_back sans_font mono_font ui_label host_editor notify_news! notify_toast! choose_save_path make_code_editor sync_code_editor! next_buffer_version! save_host_page! is_window_command toggle_fullscreen! export_png_fallback
+@use "./host" palette dark_theme surface_back sans_font ui_label host_editor notify_news! notify_toast! choose_save_path save_host_page! toggle_fullscreen! export_png_fallback
 
 const COMPILE_DEBOUNCE_SEC = 0.15
 const EXPORT_FORMATS = ((:svg, "SVG Vector"), (:dxf, "DXF CAD"), (:pdf, "PDF Drawing"), (:png, "PNG Image"), (:glb, "GLB 3D Model"))
@@ -30,7 +30,6 @@ source_hash_hex(s::AbstractString) = bytes2hex(sha256(String(s)))
   tall::px = 420px
   pinned::px = 0px
   mode::Symbol = :plan2d
-  split_sub::Symbol = :plan2d
   drawer::Symbol = :none
   source::String = ""
   saved_source::String = ""
@@ -56,9 +55,6 @@ source_hash_hex(s::AbstractString) = bytes2hex(sha256(String(s)))
   glb_loading::Bool = false
   glb_error::String = ""
   show_roof::Bool = false
-  code_sub::Any = nothing
-  code_sync_ver::Int = -1
-  code_took::Bool = false
   export_open::Bool = false
   installing_deps::Bool = false
   deps_error::String = ""
@@ -89,10 +85,6 @@ end
   title::String = ""
   subtitle::String = ""
   dot_color::Any = nothing
-end
-
-@def mutable struct ArchCodePane <: SemanticUI
-  of::Any = nothing
 end
 
 # --- State helpers & lifecycle -----------------------------------------------------------
@@ -132,7 +124,7 @@ active_result(v::ArchView) =
   v.last_good !== nothing ? v.last_good :
   v.result
 
-needs_3d(v::ArchView) = v.mode === :plan3d || (v.mode === :split && v.split_sub === :plan3d)
+needs_3d(v::ArchView) = v.mode === :plan3d
 
 edited(v::ArchView) = v.source != v.saved_source
 
@@ -211,54 +203,12 @@ ensure_viewer3d!(v::ArchView) = begin
   v.viewer3d
 end
 
-ensure_code_sub!(v::ArchView) = begin
-  if v.code_sub === nothing && has_ladder()
-    pane = part!(() -> ArchCodePane(of=v), v, :code_pane)
-    lines = split_source_lines(v.source)
-    sub = make_code_editor(v, lines; parent=pane)
-    if sub !== nothing
-      v.code_sub = sub
-      v.code_sync_ver = sub.buf.version
-    end
-  end
-  v.code_sub
-end
-
-split_source_lines(src::AbstractString) = begin
-  ls = String.(split(String(src), '\n'))
-  isempty(ls) ? [""] : ls
-end
-
-sync_code_buffer!(v::ArchView) = begin
-  sub = v.code_sub
-  sub === nothing && return v
-  b = sub.buf
-  new_lines = split_source_lines(v.source)
-  b.lines == new_lines && return v
-  b.lines = new_lines
-  max_line = length(new_lines)
-  cl = clamp(b.caret[1], 1, max_line)
-  cc = clamp(b.caret[2], 0, length(new_lines[cl]))
-  al = clamp(b.anchor[1], 1, max_line)
-  ac = clamp(b.anchor[2], 0, length(new_lines[al]))
-  b.caret = (cl, cc)
-  b.anchor = (al, ac)
-  hasproperty(b, :undo) && empty!(b.undo)
-  hasproperty(b, :redo) && empty!(b.redo)
-  hasproperty(b, :others) && empty!(b.others)
-  hasproperty(b, :kinds_at) && (b.kinds_at = -1)
-  next_buffer_version!(b)
-  v.code_sync_ver = b.version
-  v
-end
-
 apply_canvas_source!(v::ArchView, new_src::AbstractString; commit::Bool=false) = begin
   s = String(new_src)
   changed = (s != v.source)
   v.source = s
   v.dirty = (v.source != v.saved_source)
   v.canvas.source = s
-  sync_code_buffer!(v)
   if changed
     v.pending_compile_at = 0.0
     dispatch_compile!(v)
@@ -280,7 +230,6 @@ set_source!(v::ArchView, src::AbstractString; immediate::Bool=false, from_disk::
   else
     v.dirty = (v.source != v.saved_source)
   end
-  sync_code_buffer!(v)
   if immediate
     v.pending_compile_at = 0.0
     dispatch_compile!(v)
@@ -299,7 +248,6 @@ save_file!(v::ArchView) = begin
 end
 
 save_arch!(v::ArchView) = begin
-  pull_code_sub!(v)
   if v.block_mode
     v.on_commit_source !== nothing && v.on_commit_source(v.source)
     save_host_page!(v)
@@ -314,22 +262,6 @@ save_arch!(v::ArchView) = begin
   v
 end
 
-pull_code_sub!(v::ArchView) = begin
-  sub = v.code_sub
-  sub === nothing && return false
-  b = sub.buf
-  b.version == v.code_sync_ver && return false
-  v.code_sync_ver = b.version
-  new_src = join(b.lines, "\n")
-  new_src == v.source && return false
-  v.source = new_src
-  v.dirty = (v.source != v.saved_source)
-  v.canvas.source = new_src
-  v.pending_compile_at = time() + COMPILE_DEBOUNCE_SEC
-  v.on_commit_source !== nothing && v.on_commit_source(new_src)
-  true
-end
-
 reload_file!(v::ArchView) = begin
   isempty(v.path) && error("ArchView has no file path to reload")
   isfile(v.path) || error("File not found: $(v.path)")
@@ -337,26 +269,14 @@ reload_file!(v::ArchView) = begin
 end
 
 set_mode!(v::ArchView, mode::Symbol) = begin
-  mode in (:plan2d, :plan3d, :split) || error("Invalid ArchView mode: $mode")
+  mode in (:plan2d, :plan3d) || error("Invalid ArchView mode: $mode")
   v.mode = mode
-  mode === :split && ensure_code_sub!(v)
   v
 end
 
 jump_to_line!(v::ArchView, line::Int) = begin
   line > 0 || return v
-  if v.on_jump_line !== nothing && v.on_jump_line(line) === true
-    return v
-  end
-  v.mode === :split || set_mode!(v, :split)
-  sub = ensure_code_sub!(v)
-  if sub !== nothing
-    b = sub.buf
-    target = clamp(line, 1, max(1, length(b.lines)))
-    b.caret = b.anchor = (target, 0)
-    hasproperty(sub, :reveal) && (sub.reveal = true)
-    window_of(v) !== nothing && focus(sub)
-  end
+  v.on_jump_line !== nothing && v.on_jump_line(line)
   v
 end
 
@@ -516,10 +436,7 @@ tick!(v::ArchView, e=nothing) = begin
     end
   end
 
-  # 4. Poll embedded Split editor changes
-  v.mode === :split && pull_code_sub!(v)
-
-  # 5. Fire debounced compile when due
+  # 4. Fire debounced compile when due
   now = time()
   if v.pending_compile_at > 0.0 && now >= v.pending_compile_at
     v.pending_compile_at = 0.0
@@ -579,8 +496,6 @@ act!(v::ArchView, action, w=nothing) = begin
     isempty(strip(v.source)) || dispatch_glb!(v, glb_key(v))
   elseif action isa Tuple && action[1] === :mode
     set_mode!(v, action[2])
-  elseif action isa Tuple && action[1] === :split_sub
-    v.split_sub = action[2]
   elseif action isa Tuple && action[1] === :export
     fmt = action[2]
     v.export_open = false
@@ -651,47 +566,10 @@ onkey(r::ArchDrawerRow, ev::KeyRelease{Keys.mouse_left}) = click_ends!(r, ev) do
   handled
 end
 
-# --- Embedded Split code pane & key routing ----------------------------------------------
+# --- Key shortcuts on ArchView -----------------------------------------------------------
 
-"Owner key hook for Ladder's embedded `small_editor` (`Ladder.owner_key!(v::ArchView, e, w, K, command, select)`)."
-handle_code_key!(v::ArchView, e, w, K::Keys, command::Union{Nothing,Symbol}, select::Bool=false) = begin
-  if K == Keys.escape
-    v.code_took = false
-    if v.export_open
-      v.export_open = false
-      return handled
-    end
-    if e !== nothing && hasproperty(e, :buf) && e.buf.anchor != e.buf.caret
-      e.buf.anchor = e.buf.caret
-      return handled
-    end
-    target = (v.split_sub === :plan3d && v.viewer3d !== nothing) ? v.viewer3d : v.canvas
-    window_of(v) !== nothing && focus(target)
-    return handled
-  end
-  if command === :save
-    v.code_took = false
-    save_arch!(v)
-    return handled
-  end
-  if command === nothing
-    v.code_took = true
-    return :text
-  end
-  if is_window_command(command)
-    v.code_took = false
-    return nothing
-  end
-  v.code_took = true
-  :text
-end
-
-# Save on ⌘S when ArchView (canvas / 3D / toolbar) has focus outside `code_sub`.
+# Save on ⌘S when ArchView (canvas / 3D / toolbar) has focus.
 onkey(v::ArchView, ev::KeyPress{Keys.s}) = begin
-  if v.code_took
-    v.code_took = false
-    return handled
-  end
   w = ev.window
   cmd_only = w !== nothing && (Keys.cmd in w.keys) &&
              !(Keys.shft in w.keys) && !(Keys.opt in w.keys) && !(Keys.ctrl in w.keys)
@@ -700,74 +578,12 @@ onkey(v::ArchView, ev::KeyPress{Keys.s}) = begin
   handled
 end
 
-# Dismiss open Export menu on Escape when focus is outside `code_sub`.
+# Dismiss open Export menu on Escape.
 onkey(v::ArchView, ::KeyPress{Keys.escape}) = begin
   v.export_open || return nothing
   v.export_open = false
   handled
 end
-
-# Stop keys already handled by `code_sub` from bubbling to the host Editor (e.g. ⌘Z).
-onkey(v::ArchView, ::KeyPress) = v.code_took ? (v.code_took = false; handled) : nothing
-
-describe(p::ArchCodePane) = begin
-  v = p.of::ArchView
-  pal = palette()
-  if has_ladder()
-    sub = ensure_code_sub!(v)
-    if sub !== nothing
-      L = ladder()
-      host = host_editor(v)
-      host !== nothing && sync_code_editor!(sub, host)
-      g = L.gutter(sub)
-      r = rect(p)
-      room = r !== nothing && r.width > 40px ? max(r.width - g - 20px, 120px) : 320px
-      L.layout!(sub, room)
-      if hasproperty(sub, :reveal) && sub.reveal && !isempty(sub.layout)
-        b = sub.buf
-        it = L.item(sub, clamp(b.caret[1], 1, length(b.lines)))
-        top, bottom = it.top, it.top + it.tall
-        if isdefined(L, :Flow) && it.content isa L.Flow
-          k, x = L.spot(it.content, b.caret[2])
-          top = it.top + L.line_top(it.content, k)
-          bottom = top + it.content.lines[k].high
-          if isdefined(L, :wraps) && !L.wraps(sub)
-            pad_x = 24px
-            x < b.across + pad_x && (b.across = x - pad_x)
-            x > b.across + sub.width - pad_x && (b.across = x - sub.width + pad_x)
-            isdefined(L, :scroll_sideways!) && L.scroll_sideways!(sub, 0px)
-          end
-        end
-        scroll_into_view!(sub.scroll, 8px + top, 8px + bottom + 24px)
-        sub.reveal = false
-      end
-      page = Row(width(grow=GROW), Alignment.Start,
-                 padding(8px, 8px, 24px, g + 12px), clip_x=true,
-                 Box(Alignment.Start, offset_x=-L.sideways(sub), L.node!(L.Document, sub, :document)))
-      return Box(width(grow=GROW), height(grow=GROW), background(pal.bg), border(1px, :solid, pal.line)[:right],
-                 reuse!(sub.scroll, page))
-    end
-  end
-  scroll = part!(() -> Scroll(width(grow=GROW), height(grow=GROW)), v, :code_scroll)
-  Box(width(grow=GROW), height(grow=GROW), padding(10px, 8px), background(pal.bg),
-      border(1px, :solid, pal.line)[:right],
-      reuse!(scroll, Text(v.source, size=12px, family=mono_font(), color=pal.ink, wrap=WrapMode.none)))
-end
-
-cursor(::ArchCodePane) = :ibeam
-focus(p::ArchCodePane) = (p.of.code_sub !== nothing && focus(p.of.code_sub); nothing)
-onkey(p::ArchCodePane, ev::KeyPress{Keys.mouse_left}) = begin
-  v = p.of::ArchView
-  v.export_open = false
-  if has_ladder() && v.code_sub !== nothing && hittest(ev.window) === p
-    focus(v.code_sub)
-    try ladder().press!(v.code_sub, ev.window.mouse) catch end
-  end
-  handled
-end
-# Absorb pointer drag & release so interactions inside Split code never bubble to host Markdown Document.
-onkey(::ArchCodePane, ::KeyRelease{Keys.mouse_left}) = handled
-onmouse(::ArchCodePane, ::MouseMove) = handled
 
 # --- Toolbar, drawers, 3D pane & main describe -------------------------------------------
 
@@ -803,11 +619,6 @@ arch_toolbar(v::ArchView) = begin
     ("✓", pal.added)
   end
   summary = summary_text(v)
-  split_toggle = v.mode === :split ? (
-    Box(fixed_w(1px), height(16px), background(pal.line)),
-    arch_btn!(v, :split_2d, (:split_sub, :plan2d); words="2D", on=v.split_sub === :plan2d),
-    arch_btn!(v, :split_3d, (:split_sub, :plan3d); words="3D", on=v.split_sub === :plan3d),
-  ) : ()
   roof_btn = needs_3d(v) ? (
     arch_btn!(v, :roof, :toggle_roof; words="Roof", on=v.show_roof),
   ) : ()
@@ -818,8 +629,6 @@ arch_toolbar(v::ArchView) = begin
       background(pal.block), border(1px, :solid, pal.line)[:bottom],
       arch_btn!(v, :mode_2d, (:mode, :plan2d); words="2D", on=v.mode === :plan2d),
       arch_btn!(v, :mode_3d, (:mode, :plan3d); words="3D", on=v.mode === :plan3d),
-      arch_btn!(v, :mode_split, (:mode, :split); words="Split", on=v.mode === :split),
-      split_toggle...,
       roof_btn...,
       Box(fixed_w(6px)),
       (isempty(summary) ? () : (ui_label(summary, 12px; color=pal.dim),))...,
@@ -931,17 +740,7 @@ describe(v::ArchView) = begin
     window_of(v) !== nothing && redraw_in!(v, 0.05)
   end
   pal = palette()
-  main_pane = if v.mode === :plan2d
-    v.canvas
-  elseif v.mode === :plan3d
-    view_3d_pane(v)
-  else
-    code = part!(() -> ArchCodePane(of=v), v, :code_pane)
-    preview = v.split_sub === :plan3d ? view_3d_pane(v) : v.canvas
-    Row(width(grow=GROW), height(grow=GROW), Alignment.Start,
-        Box(width(percent=0.42, min=180px), height(grow=GROW), code),
-        Box(width(grow=GROW), height(grow=GROW), preview))
-  end
+  main_pane = v.mode === :plan3d ? view_3d_pane(v) : v.canvas
 
   body = Stack(width(grow=GROW), height(grow=GROW), Alignment.Start,
     Row(width(grow=GROW), height(grow=GROW), Alignment.Start,
@@ -957,7 +756,7 @@ describe(v::ArchView) = begin
          body)
 end
 
-export COMPILE_DEBOUNCE_SEC, EXPORT_FORMATS, ArchView, ArchButton, ArchDrawerRow, ArchCodePane,
+export COMPILE_DEBOUNCE_SEC, EXPORT_FORMATS, ArchView, ArchButton, ArchDrawerRow,
        wire_canvas!, active_result, needs_3d, edited, summary_text, lint_counts,
-       set_source!, save_file!, save_arch!, pull_code_sub!, reload_file!, set_mode!, jump_to_line!,
-       export_plan!, sync_code_buffer!, handle_code_key!, start_install_deps!, tick!, act!
+       set_source!, save_file!, save_arch!, reload_file!, set_mode!, jump_to_line!,
+       export_plan!, start_install_deps!, tick!, act!

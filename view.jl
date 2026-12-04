@@ -7,7 +7,7 @@
 @use "./syntax" archlang_language
 @use "./host" LADDER set_ladder! has_ladder ladder palette surface_back ui_label host_editor rasterize_svg forget_svg! notify_news! notify_toast!
 @use "./canvas" svg_cache_dir format_dim_human
-@use "./arch_view" ArchView active_result edited set_source! save_file! pull_code_sub! reload_file! export_plan! tick! handle_code_key!
+@use "./arch_view" ArchView active_result edited set_source! save_file! reload_file! export_plan! tick!
 
 const ArchFile = Union{FS.File{:arch}, FS.File{:ARCH}}
 
@@ -141,18 +141,39 @@ arch_block_lang(e, v::ArchView) = begin
 end
 
 wire_block_commit!(v::ArchView) = begin
-  v.on_commit_source === nothing || return v
-  v.on_commit_source = new_src -> begin
-    has_ladder() || return nothing
-    e = host_editor(v)
-    e === nothing && return nothing
-    lang = arch_block_lang(e, v)
-    cleaned = String(rstrip(String(new_src), '\n'))
-    new_lines = isempty(cleaned) ? String[] : String.(split(cleaned, '\n'))
-    ladder().write_block!(v, lang, new_lines; reread=false)
-    nothing
+  if v.on_commit_source === nothing
+    v.on_commit_source = new_src -> begin
+      has_ladder() || return nothing
+      e = host_editor(v)
+      e === nothing && return nothing
+      lang = arch_block_lang(e, v)
+      cleaned = String(rstrip(String(new_src), '\n'))
+      new_lines = isempty(cleaned) ? String[] : String.(split(cleaned, '\n'))
+      ladder().write_block!(v, lang, new_lines; reread=false)
+      nothing
+    end
+  end
+  if v.on_jump_line === nothing
+    v.on_jump_line = line -> jump_to_block_line!(v, line)
   end
   v
+end
+
+jump_to_block_line!(v::ArchView, line::Int) = begin
+  has_ladder() || return false
+  e = host_editor(v)
+  e === nothing && return false
+  L = ladder()
+  v.full && L.full!(v, false)
+  b = e.buf
+  target = clamp(v.first + line, 1, max(1, length(b.lines)))
+  b.caret = b.anchor = (target, 0)
+  if hasproperty(e, :plain) && !e.plain && isdefined(L, :page_level!)
+    L.page_level!(e)
+  end
+  isdefined(L, :hold!) && L.hold!(e, target, 0px)
+  window_of(e) !== nothing && focus(e)
+  true
 end
 
 arch_reread!(v::ArchView, lines) = begin
@@ -185,7 +206,6 @@ arch_block_tick!(v::ArchView) = begin
 end
 
 arch_before_save!(v::ArchView) = begin
-  pull_code_sub!(v)
   if v.block_mode && edited(v)
     wire_block_commit!(v)
     v.on_commit_source !== nothing && v.on_commit_source(v.source)
@@ -196,9 +216,7 @@ arch_before_save!(v::ArchView) = begin
 end
 
 arch_keyboard_part(v::ArchView) =
-  (v.mode === :split && v.code_sub !== nothing) ? v.code_sub :
-  (v.mode === :plan3d && v.viewer3d !== nothing) ? v.viewer3d :
-  v.canvas
+  (v.mode === :plan3d && v.viewer3d !== nothing) ? v.viewer3d : v.canvas
 
 arch_block_outline(lines::Vector{String}, i::Int, close::Int) = begin
   L = ladder()
@@ -290,7 +308,6 @@ end
 # --- `.arch` file view & preview hooks ---------------------------------------------------
 
 jump_to_file_line!(e, v::ArchView, line::Int) = begin
-  v.mode === :split && return false
   L = ladder()
   e.buf.view == :file && L.file_level!(e, :text)
   b = e.buf
@@ -359,14 +376,11 @@ end
 
 arch_leave_file!(e, path::AbstractString) = begin
   v = get(e.nodes, (:arch_file, String(path)), nothing)
-  if v isa ArchView
-    pull_code_sub!(v)
-    if edited(v)
-      try
-        save_file!(v)
-      catch err
-        notify_toast!(:arch_save, "Couldn't save floor plan", sprint(showerror, err); kind=:error, in_window=e)
-      end
+  if v isa ArchView && edited(v)
+    try
+      save_file!(v)
+    catch err
+      notify_toast!(:arch_save, "Couldn't save floor plan", sprint(showerror, err); kind=:error, in_window=e)
     end
   end
   nothing
@@ -637,8 +651,7 @@ active_arch_view(e) = begin
       v = L.block_view(e, lang, n)
       v.first, v.last = i, t
       blk_lines = b.lines[i+1:t-1]
-      has_unpulled = v.code_sub !== nothing && v.code_sub.buf.version != v.code_sync_ver
-      if !existed || (v.lines != blk_lines && !edited(v) && !has_unpulled)
+      if !existed || (v.lines != blk_lines && !edited(v))
         arch_reread!(v, blk_lines)
       end
       return v
@@ -651,7 +664,6 @@ end
 export_arch!(e, format::ArchExportFormat) = begin
   v = active_arch_view(e)
   v === nothing && error("No ArchLang floor plan is active.")
-  pull_code_sub!(v)
   dir, stem = if !isempty(v.path)
     (dirname(v.path), first(splitext(basename(v.path))))
   elseif !isempty(e.buf.path)
@@ -673,7 +685,6 @@ lint_arch!(e) = begin
   end
   v = active_arch_view(e)
   v === nothing && error("No ArchLang floor plan is active.")
-  pull_code_sub!(v)
   v.drawer = :lint
   set_source!(v, v.source; immediate=true, from_disk=!edited(v))
   v
@@ -692,7 +703,6 @@ finish_arch!(e) = begin
       return (source=text_file_mode ? join(b.lines, "\n") : v.source, changed=false, changes_count=0)
     end
   end
-  text_file_mode || pull_code_sub!(v)
   src = text_file_mode ? join(b.lines, "\n") : v.source
   res = Engine.finish_sync(src)
   if res.changed && res.source != src
@@ -794,7 +804,6 @@ install_methods!(L::Module) = begin
     $L.page_view(e, o::ArchFile) = arch_file_view(e, string(o.path))
     $L.page_covers(e, ::ArchFile) = true
     $L.page_edited(e, o::ArchFile) = arch_file_edited(e, string(o.path))
-    $L.owner_key!(v::ArchView, e, w, K, command, select) = handle_code_key!(v, e, w, K, command, select)
 
     $L.block_name(::Type{ArchView}) = "Floor Plan"
     $L.block_icon(::Type{ArchView}) = "grid-1x2"

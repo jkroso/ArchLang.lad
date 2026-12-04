@@ -1,4 +1,4 @@
-@use "github.com/jkroso/UI.jl" Text WrapMode px image_source forget_image! width height GrowType
+@use "github.com/jkroso/UI.jl" Text WrapMode px image_source forget_image!
 @use "github.com/jkroso/UI.jl/Interface/objc" libobjc cls sel msg nsstring jstring with_pool
 @use "github.com/jkroso/MiniFB.jl" Keys
 @use Skia
@@ -108,37 +108,6 @@ choose_save_path(w, default_name::AbstractString; dir::AbstractString="") = begi
   path
 end
 
-make_code_editor(owner, lines::Vector{String}; parent=owner) = begin
-  has_ladder() || return nothing
-  L = ladder()
-  buf_lines = isempty(lines) ? [""] : copy(lines)
-  buf = L.Buffer(lines=buf_lines, view=:code, lang="arch")
-  L.small_editor(owner, buf; parent=parent)
-end
-
-sync_code_editor!(sub, host) = begin
-  (has_ladder() && sub !== nothing && host !== nothing) || return sub
-  L = ladder()
-  L.follow_host!(sub, host)
-  sub.numbers = true
-  sub.wrap = false
-  if hasproperty(sub, :scroll) && sub.scroll !== nothing
-    sub.scroll.width = width(grow=GrowType.Grow)
-    sub.scroll.height = height(grow=GrowType.Grow)
-  end
-  sub
-end
-
-next_buffer_version!(b) = begin
-  if has_ladder()
-    L = ladder()
-    if isdefined(L, :stamp)
-      return (b.version = (L.stamp[] += 1))
-    end
-  end
-  b.version += 1
-end
-
 save_host_page!(node) = begin
   has_ladder() || return false
   host = host_editor(node)
@@ -147,18 +116,6 @@ save_host_page!(node) = begin
   isdefined(L, :save_page!) || return false
   L.save_page!(host)
   true
-end
-
-is_window_command(cmd::Symbol) = begin
-  if has_ladder()
-    L = ladder()
-    if isdefined(L, :command_kind)
-      try L.command_kind(cmd) === :window && return true catch end
-    end
-  end
-  cmd in (:close, :open, :open_project, :settings, :commands, :sidebar, :quit,
-          :new_window, :new_tab, :print, :export, :find, :find_next, :find_last,
-          :plain, :slides, :forward)
 end
 
 toggle_fullscreen!(v, on::Bool) = begin
@@ -199,5 +156,4 @@ end
 export LADDER, set_ladder!, has_ladder, ladder, FALLBACK_PALETTE,
        palette, dark_theme, surface_back, sans_font, mono_font, ui_label,
        host_editor, rasterize_svg, forget_svg!, notify_news!, notify_toast!, choose_save_path,
-       make_code_editor, sync_code_editor!, next_buffer_version!, save_host_page!,
-       is_window_command, toggle_fullscreen!, export_png_fallback
+       save_host_page!, toggle_fullscreen!, export_png_fallback

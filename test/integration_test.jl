@@ -162,19 +162,6 @@ try
       jump_to_line!(v, 3)
       @test e.buf.view == :text
       @test e.buf.caret[1] == 3
-
-      # Return to :file, enter :split, jump_to_line! stays in :file and moves Split caret
-      K.file_level!(e, :file)
-      set_mode!(v, :split)
-      jump_to_line!(v, 4)
-      @test e.buf.view == :file
-      @test v.mode === :split
-      @test v.code_sub !== nothing
-      @test v.code_sub.buf.caret[1] == 4
-
-      # owner_key! delegates to handle_code_key!
-      @test K.owner_key!(v, v.code_sub, nothing, Keys.a, nothing, false) === :text
-      @test K.owner_key!(v, v.code_sub, nothing, Keys.p, :commands, false) === nothing
     finally
       rm(dir, recursive=true, force=true)
     end
@@ -282,13 +269,17 @@ Living share = living_area / total_area
       K.undo!(e.buf)
       @test any(l -> occursin("4600x4000", l), e.buf.lines[s+1:t-1])
 
-      # Fullscreen protocol & before_save! on block view
+      # Fullscreen protocol, keyboard_part, & jump_to_line! stepping down to raw Markdown
       @test K.can_fill(v) == true
       @test K.keyboard_part(v) === v.canvas
       K.full!(v, true)
       @test v.full == true && v.canvas.full == true
-      K.full!(v, false)
-      @test v.full == false && v.canvas.full == false
+      jump_to_line!(v, 3)
+      @test v.full == false
+      @test e.plain == true
+      @test e.buf.caret[1] == s + 3
+      K.page_level!(e)
+      @test e.plain == false
 
       # Duplicate room label deduplication, single-room trailing comma, and empty-title fallback in plan_block_names
       dup_res = PlanResult(

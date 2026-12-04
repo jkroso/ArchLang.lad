@@ -4,7 +4,7 @@ Interactive **ArchLang** architectural floor plan extension for [Ladder](https:/
 
 ## Features
 
-- **First-class `.arch` files** — Opens `.arch` files directly in a live 2D/3D/Split architectural editor, with full Ladder view-level navigation (`⌘E` between Floor Plan, syntax-highlighted Text, Hex, and Bits) and crisp breadcrumb thumbnails.
+- **First-class `.arch` files** — Opens `.arch` files directly in a live 2D/3D architectural viewer, with full Ladder view-level navigation (`⌘E` between Floor Plan, syntax-highlighted Text, Hex, and Bits) and crisp breadcrumb thumbnails.
 - **Embedded Markdown blocks** — Write ```` ```archlang ```` or ```` ```arch ```` fenced blocks inside any Markdown document, or insert a starter plan via **Insert → Floor Plan**.
 - **Interactive 2D & 3D Views** — Pan/zoom 2D architectural SVG plans with hover inspection, double-click jump-to-source, and drag-to-resize room handles that surgically rewrite `size WxH` expressions (preserving units and `⌘Z` undo). Switch to **3D** for on-demand interactive glTF/GLB previews.
 - **Live Lint & Room Inspector** — Inspect errors, warnings, and room schedules directly in slide-out drawers with click-to-jump navigation.

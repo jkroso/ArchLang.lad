@@ -1,6 +1,6 @@
 # Studio Floor Plan
 
-Click any room below and drag its right or bottom edge handle to resize it live, or switch between **2D**, **3D**, and **Split** views.
+Click any room below and drag its right or bottom edge handle to resize it live, switch between **2D** and **3D** views, or press `⌘E` to edit the raw ArchLang source.
 
 ```archlang
 # ArchLang floor plan
@@ -26,12 +26,15 @@ plan "Studio" {
 
 Total floor area: !`studio.area` across !`length(studio.rooms)` rooms (Living: !`studio.rooms.living.area`, Kitchen: !`studio.rooms.kitchen.area`, Bath: !`studio.rooms.bath.area`).
 
+```julia
+studio
+```
 ## Cost Estimate
 
 ```sheet
-Build rate =     2800USD/m^2
+Build rate =     2800AUD/m^2
 Living fitout =  studio.rooms.living.area * Build rate
-Kitchen fitout = studio.rooms.kitchen.area * 3600USD/m^2
-Bath fitout =    studio.rooms.bath.area * 4200USD/m^2
+Kitchen fitout = studio.rooms.kitchen.area * 3600AUD/m^2
+Bath fitout =    studio.rooms.bath.area * 4200AUD/m^2
 Total estimate = Living fitout + Kitchen fitout + Bath fitout
 ```

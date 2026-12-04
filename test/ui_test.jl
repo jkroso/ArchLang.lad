@@ -6,7 +6,7 @@
 @use "../source_edit" starter_plan
 @use "../host" => H
 @use "../canvas" ArchCanvas MAX_SVG_CACHE bucket_side ensure_svg_file! svg_image_key fit_transform plan_to_screen screen_to_plan fit_view! zoom_at! room_handles hit_handle hit_element hover_badge_text pointer_down! pointer_move! pointer_up!
-@use "../arch_view" ArchView active_result needs_3d edited summary_text lint_counts set_source! save_file! reload_file! set_mode! jump_to_line! export_plan! sync_code_buffer! handle_code_key! tick! act!
+@use "../arch_view" ArchView active_result needs_3d edited summary_text lint_counts set_source! save_file! reload_file! set_mode! jump_to_line! export_plan! tick! act!
 
 const TEST_PLAN = """
 plan "UI Test Studio" {
@@ -470,13 +470,14 @@ try
       v.block_mode = false
       v.glb_error = ""
 
-      # Switch to :split and test jump_to_line!
+      # jump_to_line! delegates cleanly to on_jump_line and set_mode! rejects :split
       jumped = Int[]
       v.on_jump_line = ln -> push!(jumped, ln)
       set_mode!(v, :plan2d)
       jump_to_line!(v, 3)
-      @test v.mode === :split
+      @test v.mode === :plan2d
       @test jumped == [3]
+      @test_throws ErrorException set_mode!(v, :split)
       @test describe(v) !== nothing
 
       # 5. End-to-end canvas drag commit through ArchView updates source & invokes on_commit_source
@@ -589,61 +590,7 @@ try
           set_source!(v, saved_valid_src; immediate=true)
           @test wait_for!(() -> !v.compiling && v.result !== nothing && v.result.ok, v)
 
-          # 9. sync_code_buffer! advances mock Ladder.stamp[] monotonically and clears undo/redo/others
-          mock_buf = MockExportLadder.MockBuf(
-            [""], (1, 0), (1, 0), MockExportLadder.stamp[], MockExportLadder.stamp[],
-            Any[:stale_undo], Any[:stale_redo], Any[((1, 0), (1, 0))],
-          )
-          mock_sub = (buf=mock_buf,)
-          v.code_sub = mock_sub
-          v.code_sync_ver = mock_buf.version
-          v.mode = :split
-          sync_code_buffer!(v)
-          @test MockExportLadder.stamp[] == 101
-          @test mock_buf.version == 101
-          @test v.code_sync_ver == 101
-          @test mock_buf.kinds_at == -1
-          @test isempty(mock_buf.undo) && isempty(mock_buf.redo) && isempty(mock_buf.others)
-          @test join(mock_buf.lines, "\n") == v.source
-
-          # Subsequent user edit bumps stamp[] to 102 -> tick! sees version mismatch (no collision!)
-          mock_buf.lines[1] = "# edited by user"
-          mock_buf.version = (MockExportLadder.stamp[] += 1)
-          @test mock_buf.version == 102 && mock_buf.version != v.code_sync_ver
-          tick!(v)
-          @test v.code_sync_ver == 102
-          @test startswith(v.source, "# edited by user")
-
-          # 10. handle_code_key! routes ⌘S save, window commands, Esc, and normal typing cleanly
-          arch_file = joinpath(dir, "key_save.arch")
-          v.path = arch_file
-          v.block_mode = false
-          v.saved_source = ""
-          v.dirty = true
-          @test handle_code_key!(v, mock_sub, nothing, Keys.s, :save) === handled
-          @test !v.code_took
-          @test isfile(arch_file) && read(arch_file, String) == v.source && !edited(v)
-
-          # Window commands pass through (return nothing, code_took=false) so only host window runs them once
-          @test handle_code_key!(v, mock_sub, nothing, Keys.w, :close) === nothing
-          @test !v.code_took
-
-          # Normal text key goes to code_sub (:text) and marks code_took=true so ArchView absorbs bubble
-          @test handle_code_key!(v, mock_sub, nothing, Keys.a, nothing) === :text
-          @test v.code_took
-
-          # Esc collapses active selection or closes export menu without bubbling
-          mock_buf.anchor = (1, 0)
-          mock_buf.caret = (1, 5)
-          @test handle_code_key!(v, mock_sub, nothing, Keys.escape, nothing) === handled
-          @test !v.code_took && mock_buf.anchor == mock_buf.caret
-          v.export_open = true
-          @test handle_code_key!(v, mock_sub, nothing, Keys.escape, nothing) === handled
-          @test !v.export_open
-
-          v.code_sub = nothing
-
-          # 11. Clearing source to empty clears 2D & 3D state and discards late worker results
+          # 9. Clearing source to empty clears 2D & 3D state and discards late worker results
           set_source!(v, "   "; immediate=true)
           @test v.result === nothing && v.last_good === nothing
           @test v.glb_bytes === nothing && isempty(v.glb_hash) && isempty(v.glb_requested_hash)
