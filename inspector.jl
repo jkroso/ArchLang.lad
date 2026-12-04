@@ -3,11 +3,11 @@
 @use "github.com/jkroso/UI.jl" Box Column Row Scroll Text TextInput Icon SemanticUI GrowType Alignment WrapMode width height padding background border radius px describe handled focus onblur window_of ishovered cursor click_starts! click_ends!
 @use Colors: @colorant_str, RGBA
 @use "./model" RoomInfo WallInfo OpeningInfo FurnitureInfo PlanResult
-@use "./source_edit" parse_dim_mm snap_mm statement_header_end can_resize_room rewrite_room_dimension can_resize_furniture rewrite_furniture_dimension set_clause_value remove_clause set_statement_flag set_door_kind set_window_kind set_room_label delete_statement
+@use "./source_edit" parse_dim_mm snap_mm statement_header_end can_resize_room rewrite_room_dimension can_resize_furniture rewrite_furniture_dimension set_clause_value remove_clause set_statement_flag set_door_kind set_window_kind set_room_label delete_statement splice_bytes
 @use "./canvas" format_dim_human
 @use "./host" palette dark_theme sans_font ui_label
 @use "./panels" faded mixed panel_colour panel_look foot_colour icon_look word_look menu! menu_width
-@use "./lengths" Typed read_length set_length length_code size_spans keep_code figures
+@use "./lengths" Typed read_length set_length length_code size_spans keep_code figures text_at kept_codes comment_of
 
 const GROW = GrowType.Grow
 const CLEAR = RGBA(0.0, 0.0, 0.0, 0.0)
@@ -120,6 +120,25 @@ sized(source, obj, axis, prop, mm, least) = begin
   keep_code(out, stop, prop, nothing, "")
 end
 
+"""
+`src` with the two sides of the `size` of the statement from `start0` to
+`end0` swapped, as a part's room on the plan is when it turns a quarter, and
+the code that the line's comment keeps for each side going with it. `src`
+when the statement has no size.
+"""
+turned_size(src::String, start0::Int, end0::Int) = begin
+  spans = size_spans(src, start0, end0)
+  spans === nothing && return src
+  (w0, w1), (h0, h1) = spans
+  out = splice_bytes(src, w0, h1, text_at(src, (h0, h1)) * text_at(src, (w1, h0)) * text_at(src, (w0, w1)))
+  stop = statement_header_end(codeunits(out), start0, end0)
+  _, codes = kept_codes(comment_of(out, stop))
+  kept(name) = (i = findfirst(p -> p.first == name, codes); i === nothing ? (nothing, "") : codes[i].second)
+  (wc, wt), (dc, dt) = kept("width"), kept("depth")
+  out = keep_code(out, stop, :width, dc, dt)
+  keep_code(out, stop, :depth, wc, wt)
+end
+
 "Apply a single property edit `(prop, value)` to the selected object in `source`, returning updated source or `nothing`."
 apply_property_edit(source::AbstractString, res::PlanResult, kind::Symbol, id::AbstractString, prop::Symbol, value) = begin
   obj = find_selected_object(res, kind, id)
@@ -204,9 +223,16 @@ apply_property_edit(source::AbstractString, res::PlanResult, kind::Symbol, id::A
       deg = value isa Real && !(value isa Bool) ? round(Int, Float64(value)) : tryparse(Int, strip(String(value)))
       deg === nothing && return nothing
       deg = mod(deg, 360)
-      return deg == 0 ?
-        remove_clause(source, obj.span_start, obj.span_end, "rotate"; has_value=true) :
-        set_clause_value(source, obj.span_start, obj.span_end, "rotate", string(deg))
+      was = round(Int, obj.rotate)
+      deg == mod(was, 360) && return String(source)
+      # Always `rotate 0` and never no clause: with none, ArchLang turns a part
+      # against a wall to face the room, as it turns a toilet at the bottom to 180°
+      out = set_clause_value(source, obj.span_start, obj.span_end, "rotate", string(deg))
+      out === nothing && return nothing
+      # A quarter turn swaps the sides of the size, which is the part's room on the
+      # plan, as ArchLang does for a part with no size
+      quarter = mod(was, 90) == 0 && isodd(div(mod(deg - was, 360), 90))
+      return quarter ? turned_size(out, obj.span_start, obj.span_end + ncodeunits(out) - ncodeunits(source)) : out
     elseif prop === :anchor
       val = lowercase(strip(String(value)))
       val in ANCHOR_VALUES || return nothing
