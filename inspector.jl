@@ -789,4 +789,4 @@ build_properties_drawer(host, source::AbstractString, res::Union{Nothing,PlanRes
   card(rows...)
 end
 
-export INSPECTOR_W, PropButton, PropField, PropChoice, commit_prop_field!, find_selected_object, apply_property_edit, build_properties_drawer
+export INSPECTOR_W, ANCHOR_VALUES, PropButton, PropField, PropChoice, commit_prop_field!, find_selected_object, apply_property_edit, build_properties_drawer

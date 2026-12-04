@@ -412,5 +412,5 @@ length_code(source::AbstractString, start0::Int, end0::Int, key, name) = begin
   code === nothing ? plan_code(text) : code
 end
 
-export Typed, read_length, set_length, length_code, size_spans, clause_span, julia_code, plan_code, one_length, archlang, millimetres, figures,
+export Typed, read_length, set_length, length_code, size_spans, text_at, clause_span, julia_code, plan_code, one_length, archlang, millimetres, figures,
        kept_codes, keep_code, workspace

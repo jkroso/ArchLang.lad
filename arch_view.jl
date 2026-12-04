@@ -1539,7 +1539,7 @@ describe(v::ArchView) = begin
 end
 
 export COMPILE_DEBOUNCE_SEC, EXPORT_FORMATS, EXPORT_BUTTONS, ArchView, compiled, give!, param_sheet!, left_row!,
-       wire_canvas!, active_result, needs_3d, edited, summary_text, lint_counts, tell_checks!,
+       wire_canvas!, active_result, needs_3d, edited, env_status, glb_key, source_hash_hex, apply_canvas_source!, summary_text, lint_counts, tell_checks!,
        has_selection, select_object!, apply_inspector_edit!, pointed, made_for,
        set_source!, save_file!, save_arch!, reload_file!, set_mode!, jump_to_line!,
        export_plan!, start_install_deps!, tick!, act!,

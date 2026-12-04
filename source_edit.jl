@@ -564,7 +564,7 @@ plan "$(escape_plan_title(title))" {
 }
 """
 
-export parse_dim_mm, format_dim, snap_mm, can_resize_room, rewrite_room_dimension,
+export DOOR_KINDS, WINDOW_KINDS, parse_dim_mm, format_dim, snap_mm, can_resize_room, rewrite_room_dimension,
        can_resize_furniture, rewrite_furniture_dimension, set_clause_value,
        remove_clause, set_statement_flag, set_opening_kind, set_door_kind,
        set_window_kind, set_room_label, delete_statement, slugify_room, starter_plan

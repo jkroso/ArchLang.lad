@@ -9,6 +9,7 @@
 @use "./canvas" svg_cache_dir format_dim_human
 @use "./params" plan_params page_given FromPage
 @use "./arch_view" ArchView active_result edited set_source! save_file! reload_file! export_plan! tick! show_checks! give!
+@use "./agent" => Agent
 
 const ArchFile = Union{FS.File{:arch}, FS.File{:ARCH}}
 
@@ -863,6 +864,12 @@ install_methods!(L::Module) = begin
   isdefined(L, :leave_file_view!) && Core.eval(@__MODULE__, :($L.leave_file_view!(e, o::ArchFile) = arch_leave_file!(e, string(o.path))))
   isdefined(L, :reload_file_view!) && Core.eval(@__MODULE__, :($L.reload_file_view!(e, o::ArchFile) = arch_reload_file!(e, string(o.path))))
   isdefined(L, :file_preview) && Core.eval(@__MODULE__, :($L.file_preview(l, o::ArchFile, note) = arch_file_preview(l, o, note)))
+  # What a plan says to the agent beside it, and the functions that it gives the agent's code: see agent.jl
+  isdefined(L, :Offer) && Core.eval(@__MODULE__, quote
+    $L.Offer.about(v::ArchView) = Agent.about(v)
+    $L.Offer.status(v::ArchView) = Agent.status(v)
+    $L.Offer.tools(v::ArchView) = $L.Offer.Tool[$L.Offer.Tool(f, use, does) for (f, use, does) in Agent.TOOLS]
+  end)
   METHODS_LADDER[] = L
   nothing
 end
