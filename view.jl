@@ -5,9 +5,10 @@
 @use "./engine" => Engine
 @use "./source_edit" slugify_room starter_plan
 @use "./syntax" archlang_language
-@use "./host" LADDER set_ladder! has_ladder ladder palette surface_back ui_label host_editor rasterize_svg forget_svg! notify_news! notify_toast!
+@use "./host" LADDER set_ladder! has_ladder ladder palette surface_back ui_label host_editor rasterize_svg forget_svg! notify_news! notify_toast! values_of_page
 @use "./canvas" svg_cache_dir format_dim_human
-@use "./arch_view" ArchView active_result edited set_source! save_file! reload_file! export_plan! tick! show_checks!
+@use "./params" plan_params page_given FromPage
+@use "./arch_view" ArchView active_result edited set_source! save_file! reload_file! export_plan! tick! show_checks! give!
 
 const ArchFile = Union{FS.File{:arch}, FS.File{:ARCH}}
 
@@ -194,6 +195,7 @@ end
 arch_block_tick!(v::ArchView) = begin
   prev_ver = v.result_version
   e = host_editor(v)
+  e === nothing || take_page!(v, e)
   tick!(v, e)
   if v.result_version != prev_ver && has_ladder()
     L = ladder()
@@ -203,6 +205,28 @@ arch_block_tick!(v::ArchView) = begin
     e !== nothing && window_of(e) !== nothing && redraw_in!(e, 0)
   end
   v
+end
+
+"""
+Give the parameters of the plan of the block `v` the values that its page,
+the page of the editor `e`, gives them: see params.jl. A value that uses the
+numbers that the plan gives the page isn't one of them.
+"""
+take_page!(v::ArchView, e) = begin
+  had = get(v.parts, :params, nothing)
+  params = had !== nothing && had[1] == v.source ? had[2] : plan_params(v.source)
+  v.parts[:params] = (v.source, params)
+  if isempty(params)
+    give!(v, Dict{String,String}(), FromPage[])
+    return v
+  end
+  res = active_result(v)
+  lines = String.(split(v.source, '\n'))
+  title = res !== nothing ? res.title : plan_title_from_lines(lines, 0, length(lines) + 1)
+  page = values_of_page(e; besides=(plan_var_name(PlanResult(title=title)),))
+  page === nothing && return v
+  given, notes = page_given(params, page...)
+  give!(v, given, notes)
 end
 
 arch_before_save!(v::ArchView) = begin

@@ -106,6 +106,29 @@ input_code(box) = ladder().field_code(box)
 "Put `text` in the field `box` that `code_input` made"
 set_input_code!(box, text::AbstractString) = (ladder().set_field_code!(box, String(text)); box)
 
+"""
+Ladder's own sheet, with a row for each of `rows`, each a name and its code,
+or nothing when ArchLang runs without Ladder. Its rows show what their code
+comes to, and its keys work as they do in a sheet on a page.
+"""
+sheet_input(rows) = (has_ladder() && isdefined(ladder(), :sheet_field)) ? ladder().sheet_field(rows) : nothing
+"The rows of the sheet `s` that `sheet_input` made, each a name and its code"
+input_rows(s) = ladder().field_rows(s)
+"Show the rows `rows` in the sheet `s` that `sheet_input` made"
+set_input_rows!(s, rows) = (ladder().set_field_rows!(s, rows); s)
+"The row of the sheet `s` that the caret is in while it has the keyboard, counted from 1, or else 0"
+input_row(s) = ladder().field_row(s)
+"How wide the sheet `s` that `sheet_input` made must be, in px, to show each of its rows whole"
+input_wide(s) = ladder().field_wide(s)
+
+"""
+What each name of the page of the editor `e` comes to, by the name Julia
+knows it by, and the names whose values use one of `besides`. Nothing when
+ArchLang runs without Ladder. See Ladder's `page_values`.
+"""
+values_of_page(e; besides=()) =
+  (has_ladder() && isdefined(ladder(), :page_values)) ? ladder().page_values(e; besides=besides) : nothing
+
 "Open a macOS `NSSavePanel` with `default_name`; returns `nothing` in headless runs or on cancel."
 choose_save_path(w, default_name::AbstractString; dir::AbstractString="") = begin
   (Sys.isapple() && w !== nothing && hasproperty(w, :glfw) && !isempty(w.glfw)) || return nothing
@@ -176,4 +199,5 @@ end
 export LADDER, set_ladder!, has_ladder, ladder, FALLBACK_PALETTE,
        palette, dark_theme, surface_back, sans_font, mono_font, ui_label,
        host_editor, rasterize_svg, forget_svg!, notify_news!, notify_toast!, notify_untoast!, choose_save_path,
-       save_host_page!, toggle_fullscreen!, export_png_fallback, code_input, input_code, set_input_code!
+       save_host_page!, toggle_fullscreen!, export_png_fallback, code_input, input_code, set_input_code!,
+       sheet_input, input_rows, set_input_rows!, input_row, input_wide, values_of_page

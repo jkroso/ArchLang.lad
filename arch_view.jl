@@ -1,15 +1,16 @@
 @use "github.com/jkroso/Prospects.jl" @def
 @use "github.com/jkroso/MiniFB.jl" KeyPress KeyRelease Keys onkey
-@use "github.com/jkroso/UI.jl" Box Stack Column Row Scroll Text Icon SemanticUI GrowType Alignment WrapMode width height padding background border radius shadow px describe handled window_of ishovered cursor redraw_in! rect STLViewer show! fit_model!
+@use "github.com/jkroso/UI.jl" Box Stack Column Row Scroll Text Icon SemanticUI GrowType Alignment WrapMode width height padding background border radius shadow px describe handled window_of focus ishovered cursor redraw_in! rect STLViewer show! fit_model!
 @use SHA: sha256
 @use Colors: @colorant_str, RGBA
 @use "./model" RoomInfo LintIssue GlbData PlanResult
 @use "./engine" compile_sync export_file_sync finish_sync request_compile! request_glb_data! install_deps_async! deps_installed find_js_runtime
 @use "./canvas" ArchCanvas fit_view! zoom_at! set_canvas_result! format_dim_human humanize_name
 @use "./pick3d" Arch3DStage
-@use "./inspector" INSPECTOR_W find_selected_object apply_property_edit build_properties_drawer
+@use "./inspector" INSPECTOR_W find_selected_object apply_property_edit build_properties_drawer prop_btn!
+@use "./params" FromPage Move given_source moved_back param_rows sheet_edit
 @use "./panels" RIBBON_ROW faded mixed panel_colour panel_look Press Card Grip icon_look tab_look tool_look word_look divider menu!
-@use "./host" LADDER palette dark_theme surface_back sans_font ui_label host_editor notify_news! notify_toast! notify_untoast! choose_save_path save_host_page! toggle_fullscreen! export_png_fallback
+@use "./host" LADDER palette dark_theme surface_back sans_font ui_label host_editor notify_news! notify_toast! notify_untoast! choose_save_path save_host_page! toggle_fullscreen! export_png_fallback sheet_input input_rows set_input_rows! input_row input_wide
 
 const COMPILE_DEBOUNCE_SEC = 0.15
 const EXPORT_FORMATS = ((:svg, "SVG Vector"), (:dxf, "DXF CAD"), (:pdf, "PDF Drawing"), (:png, "PNG Image"), (:glb, "GLB 3D Model"))
@@ -84,6 +85,8 @@ source_hash_hex(s::AbstractString) = bytes2hex(sha256(String(s)))
   parts::Dict{Any,Any} = Dict{Any,Any}()
   wired::Bool = false
   preview_dirty::Bool = false
+  given::Dict{String,String} = Dict{String,String}()   # the page's value of each parameter that the page gives one, as the plan's code: see params.jl
+  from_page::Vector{FromPage} = FromPage[]              # what the page gives each parameter that it names, and why the plan doesn't use a value: see `tell_page!`
 end
 
 @def mutable struct ArchButton <: SemanticUI
@@ -276,22 +279,77 @@ dispatch_compile!(v::ArchView) = begin
   end
   rt_ok, deps_ok = env_status(v)
   (rt_ok && deps_ok) || return v
-  h = source_hash_hex(src)
+  text, moves = compiled(v)
+  h = source_hash_hex(text)
   v.compiling = true
-  request_compile!(objectid(v), src) do res, err
+  request_compile!(objectid(v), text) do res, err
     lock(v.pending_lock) do
-      v.pending_result[] = (h, res, err)
+      v.pending_result[] = (h, res, err, moves)
     end
   end
   v
 end
 
-glb_key(v::ArchView, src::AbstractString=v.source) = source_hash_hex(src) * (v.show_roof ? ":roof" : ":open")
+"""
+The text that the compiler reads for the plan of `v`: the plan's own, with
+the page's value of each parameter that the page gives one. With it, where
+those values are in it: see `given_source`.
+"""
+compiled(v::ArchView) = begin
+  had = get(v.parts, :compiled, nothing)
+  had !== nothing && had[1] == v.source && had[2] == v.given && return had[3]
+  out = given_source(v.source, v.given)
+  v.parts[:compiled] = (v.source, copy(v.given), out)
+  out
+end
+
+"""
+Give the parameters of the plan of `v` the values `given`, as the plan's
+code by each one's name, and what the page says of them. The plan is
+compiled again when the values have changed.
+"""
+give!(v::ArchView, given::AbstractDict, notes) = begin
+  v.from_page = notes
+  tell_page!(v, notes)
+  given == v.given && return v
+  v.given = Dict{String,String}(given)
+  isempty(strip(v.source)) || (v.pending_compile_at = time())
+  v
+end
+
+"The toast about a value of the page that the plan of `v` doesn't use"
+page_toast(v::ArchView, key) = (:archlang_page, objectid(v), key)
+
+"""
+Tell of each value of the page that the plan doesn't use, in a toast of its
+own, once, as `tell_checks!` tells of a check. Its title names the parameter
+and its words say why. A toast goes when the plan can use the value, or the
+page no longer gives one.
+"""
+tell_page!(v::ArchView, notes) = begin
+  told = get!(() -> Set{String}(), v.parts, :page_told)::Set{String}
+  refused = filter(f -> !isempty(f.why), notes)
+  now = Set(f.name * "|" * f.why for f in refused)
+  for key in collect(told)
+    key in now && continue
+    delete!(told, key)
+    notify_untoast!(page_toast(v, key); in_window=host_editor(v))
+  end
+  for f in refused
+    key = f.name * "|" * f.why
+    key in told && continue
+    push!(told, key)
+    notify_toast!(page_toast(v, key), "The plan doesn't use the page's $(f.name)", f.why; kind=:error, in_window=host_editor(v))
+  end
+  v
+end
+
+glb_key(v::ArchView, src::AbstractString=compiled(v)[1]) = source_hash_hex(src) * (v.show_roof ? ":roof" : ":open")
 
 dispatch_glb!(v::ArchView, h::String) = begin
   rt_ok, deps_ok = env_status(v)
   (rt_ok && deps_ok) || return v
-  src = v.source
+  src = compiled(v)[1]
   roof = v.show_roof
   v.glb_loading = true
   v.glb_requested_hash = h
@@ -349,7 +407,7 @@ end
 
 apply_inspector_edit!(v::ArchView, prop::Symbol, val) = begin
   res = v.result
-  (res !== nothing && res.ok && res.source_hash == source_hash_hex(v.source)) || return v
+  (res !== nothing && res.ok && res.source_hash == source_hash_hex(compiled(v)[1])) || return v
   kind = v.canvas.selected_kind
   id = v.canvas.selected_id
   (kind === nothing || kind === :none || isempty(id)) && return v
@@ -463,7 +521,8 @@ end
 
 export_plan!(v::ArchView, format::Symbol, outpath::AbstractString; in_window=nothing) = begin
   fmt = Symbol(lowercase(String(format)))
-  src = v.source
+  # The file is the plan as it's shown, with the page's values of its parameters
+  src = compiled(v)[1]
   src_h = source_hash_hex(src)
   roof = v.show_roof
   dest = abspath(String(outpath))
@@ -514,6 +573,7 @@ end
 "Drain worker thread handoffs on UI thread 1, fire debounced compiles, sync split edits, and trigger lazy 3D GLB."
 tick!(v::ArchView, e=nothing) = begin
   wire_canvas!(v)
+  left_row!(v)
 
   # 1. Drain compiled 2D result (discard late results when source cleared or superseded)
   got_res = lock(v.pending_lock) do
@@ -523,10 +583,14 @@ tick!(v::ArchView, e=nothing) = begin
   end
   if got_res !== nothing
     src_hash, res, err = got_res
+    # A result has no places to move when the compiler read the plan's own text
+    moves = length(got_res) >= 4 ? got_res[4] : Move[]
     if isempty(strip(v.source))
       v.compiling = false
-    elseif src_hash == source_hash_hex(v.source)
+    elseif src_hash == source_hash_hex(compiled(v)[1])
       v.compiling = false
+      # The places of the parts are in the plan's own text, which the panels change
+      res === nothing || (res = moved_back(res, moves))
       v.result = res
       if res !== nothing && res.ok
         v.last_good = res
@@ -846,6 +910,9 @@ act!(v::ArchView, action, w=nothing) = begin
     v.drawer = (v.drawer === :properties ? :none : :properties)
   elseif action === :close_properties
     select_object!(v, nothing, "")
+  elseif action === :parameters
+    v.drawer = v.drawer === :parameters ? :none : :parameters
+    v.drawer === :parameters || left_row!(v)
   elseif action === :toggle_full
     toggle_fullscreen!(v, !v.full)
     v.canvas.full = v.full
@@ -916,8 +983,9 @@ onkey(v::ArchView, ev::KeyPress{Keys.z}) = begin
   handled
 end
 
-# Close the properties on Escape.
+# Close the properties, or the parameters, on Escape.
 onkey(v::ArchView, ::KeyPress{Keys.escape}) = begin
+  v.drawer === :parameters && (act!(v, :parameters); return handled)
   v.drawer === :properties || return nothing
   select_object!(v, nothing, "")
   handled
@@ -990,8 +1058,9 @@ tab(v::ArchView, name, mode) =
   end
 
 """
-The plan's tools: its checks, Finish, and Export, which opens a menu of the
-kinds of file. The list of its parts opens and closes from its own title.
+The plan's tools: its checks, its parameters, Finish, and Export, which opens
+a menu of the kinds of file. The list of its parts opens and closes from its
+own title.
 """
 tools(v::ArchView) = begin
   icon, colour, said = checks_look(v)
@@ -999,6 +1068,8 @@ tools(v::ArchView) = begin
   Any[
     tool_button(v, :checks, icon, "Checks", "$(said): show them in the list of the plan's parts";
                 act=doing(v, :show_checks), color=colour, note=lc.total > 0 ? string(lc.total) : ""),
+    tool_button(v, :parameters, "sliders", "Parameters", "The plan's parameters, which the page can give values";
+                act=doing(v, :parameters), on=v.drawer === :parameters),
     tool_button(v, :finish, "magic", "Finish", "Let ArchLang add what the plan leaves out";
                 act=doing(v, :finish), off=isempty(strip(v.source))),
     tool_button(v, :export_menu, "box-arrow-up", "Export", "Export the plan as a file";
@@ -1255,8 +1326,9 @@ end
 
 # --- The properties at the right, and the buttons at the bottom --------------------------
 
-"The properties of what's selected, in a panel at the right, as SolidCraft's forms"
+"The properties of what's selected, or the plan's parameters, in a panel at the right, as SolidCraft's forms"
 side(v::ArchView) = begin
+  v.drawer === :parameters && return (card!(() -> params_card(v), v, :params),)
   v.drawer === :properties || return ()
   errored = v.result !== nothing && !v.result.ok
   box = rect(v)
@@ -1292,6 +1364,133 @@ views(v::ArchView) = card!(v, :views) do
     tab(v, "2D", :plan2d), tab(v, "3D", :plan3d),
     Box(width(1px), height(20px), background(pal.line)),
     icon_button(v, :fit, "fullscreen", needs_3d(v) ? "Show all of the plan" : "Fill the view with the paper"; act=doing(v, :fit)), how...)
+end
+
+# --- The parameters of the plan ----------------------------------------------------------
+#
+# The Parameters panel is a sheet, as SolidCraft's is, with a row for each
+# `let` of the plan: see params.jl. A row goes to the plan when the caret
+# leaves it, or when the sheet gives up the keyboard. The sheet shows the
+# plan's parameters again when they change, but not while a row holds typing
+# that hasn't gone to the plan. The panel shows only the plan's own values. A
+# value that the page gives a parameter is in the page itself, and a toast
+# tells of one that the plan doesn't use: see `tell_page!`.
+
+"The rows of the Parameters panel for the plan of `v`: each parameter's name and code"
+rows_of(v::ArchView) = begin
+  had = get(v.parts, :param_rows, nothing)
+  had !== nothing && had[1] == v.source && return had[2]
+  rows = param_rows(v.source)
+  v.parts[:param_rows] = (v.source, rows)
+  rows
+end
+
+"The sheet of the Parameters panel, or nothing when ArchLang runs without Ladder"
+param_sheet!(v::ArchView) = begin
+  s = get(v.parts, :param_sheet, nothing)
+  s === nothing || return s
+  rows = rows_of(v)
+  s = sheet_input(rows)
+  s === nothing && return nothing
+  setfield!(s, :parent, v)
+  v.parts[:param_sheet] = s
+  v.parts[:sheet_base] = rows
+  v.parts[:sheet_sent] = input_rows(s)
+  s
+end
+
+"""
+Show the plan's parameters in the sheet `s` when they've changed since it
+last showed them. A row that isn't done yet stays where it is: one with no
+name or no code, and the empty row that the caret is in.
+"""
+follow_sheet!(v::ArchView, s) = begin
+  rows = rows_of(v)
+  rows == get(v.parts, :sheet_base, nothing) && return s
+  had = input_rows(s)
+  had == get(v.parts, :sheet_sent, had) || return s
+  shown = copy(rows)
+  typing = input_row(s)
+  for (i, (n, c)) in enumerate(had)
+    (isempty(n) || isempty(c)) || continue
+    (isempty(n) && isempty(c) && i != typing) && continue
+    insert!(shown, min(i, length(shown) + 1), (n, c))
+  end
+  set_input_rows!(s, shown)
+  v.parts[:sheet_base] = rows
+  v.parts[:sheet_sent] = input_rows(s)
+  s
+end
+
+"""
+Give the plan what was typed in the sheet of its parameters, when the caret
+has left the row it was in, or the sheet has given up the keyboard. A sheet
+that doesn't show gives the keyboard back to the plan.
+"""
+left_row!(v::ArchView) = begin
+  s = get(v.parts, :param_sheet, nothing)
+  s === nothing && return nothing
+  row = input_row(s)
+  if row != 0 && v.drawer !== :parameters
+    focus(v)
+    row = 0
+  end
+  was = get(v.parts, :sheet_row, 0)
+  v.parts[:sheet_row] = row
+  row != was && was != 0 && send_sheet!(v, s)
+  nothing
+end
+
+"Give the plan the rows of the sheet `s`, when they've changed since it last did: see `sheet_edit`. A toast says what the plan can't take."
+send_sheet!(v::ArchView, s) = begin
+  now = input_rows(s)
+  now == get(v.parts, :sheet_sent, nothing) && return v
+  v.parts[:sheet_sent] = now
+  src, said = sheet_edit(v.source, something(get(v.parts, :sheet_base, nothing), rows_of(v)), now)
+  foreach(words -> notify_toast!((:archlang_params, words), words; kind=:error, in_window=host_editor(v)), said)
+  # The sheet shows the plan's parameters again, as the plan has them now
+  v.parts[:sheet_base] = nothing
+  src == v.source || apply_canvas_source!(v, src; commit=true)
+  v
+end
+
+"""
+How wide the Parameters panel is: as wide as the properties panel, or as wide
+as the sheet `s` needs to show each row whole, but no more than half the view
+"""
+params_wide(v::ArchView, s) = begin
+  s === nothing && return INSPECTOR_W
+  box = rect(v)
+  most = box === nothing ? 2pxf(INSPECTOR_W) : max(pxf(INSPECTOR_W), pxf(box.width) / 2)
+  # The sheet, with the padding of the panel at its sides and its border
+  px(clamp(input_wide(s) + 2 * 10 + 2, pxf(INSPECTOR_W), most))
+end
+
+"""
+The plan's parameters, in a panel at the right, as SolidCraft's: a sheet
+with a row for each `let` of the plan, as the plan has it. Without Ladder, it
+lists them.
+"""
+params_card(v::ArchView) = begin
+  pal = palette()
+  s = param_sheet!(v)
+  s === nothing || follow_sheet!(v, s)
+  close = prop_btn!((make, key) -> part!(make, v, key), v, action -> act!(v, action), :close_params, :parameters;
+                    words="×", compact=true, tip="Close")
+  header = Row(width(grow=GROW), height(40px), padding(0px, 6px, 0px, 12px), child_gap=8px, Alignment.Center,
+               border(1px, :solid, faded(pal.line, 0.7))[:bottom],
+               Icon("sliders", size=16px, color=pal.ink),
+               Box(width(grow=GROW), clip_x=true, Alignment.Start, ui_label("Parameters", 13.5px; color=pal.ink, weight="Semibold")),
+               close)
+  rows = rows_of(v)
+  sheet = s !== nothing ? (s,) :
+    Tuple(Row(width(grow=GROW), child_gap=8px, Alignment.Center, Box(ui_label(n, 12px; color=pal.ink)), Box(width(grow=GROW)),
+              Box(ui_label(c, 12px; color=pal.dim))) for (n, c) in rows)
+  about = isempty(rows) ? (Text("Each row is a `let` of the plan, like width = 4.5m. A sum or a sheet's row on the page with the same name gives it its value.",
+                                size=12px, family=sans_font(), color=pal.dim, wrap=WrapMode.words),) : ()
+  Column(width(params_wide(v, s)), panel_look(panel_round(v))..., clip=true, Alignment.Start,
+    header,
+    Column(width(grow=GROW), padding(12px, 10px), child_gap=8px, Alignment.Start, sheet..., about...))
 end
 
 # --- The view ----------------------------------------------------------------------------
@@ -1339,7 +1538,7 @@ describe(v::ArchView) = begin
     panels)
 end
 
-export COMPILE_DEBOUNCE_SEC, EXPORT_FORMATS, EXPORT_BUTTONS, ArchView,
+export COMPILE_DEBOUNCE_SEC, EXPORT_FORMATS, EXPORT_BUTTONS, ArchView, compiled, give!, param_sheet!, left_row!,
        wire_canvas!, active_result, needs_3d, edited, summary_text, lint_counts, tell_checks!,
        has_selection, select_object!, apply_inspector_edit!, pointed, made_for,
        set_source!, save_file!, save_arch!, reload_file!, set_mode!, jump_to_line!,

@@ -634,7 +634,8 @@ end
 draw_svg_image(ctx, img, src_w, src_h, dx, dy, dw, dh; alpha::UInt8=0xff) = begin
   paint = Skia.sk_paint_new()
   Skia.sk_paint_set_antialias(paint, true)
-  alpha < 0xff && Skia.sk_paint_set_alpha(paint, alpha)
+  # Skia draws an image as opaque as the paint's colour, and its binding has no sk_paint_set_alpha
+  alpha < 0xff && Skia.sk_paint_set_color(paint, UInt32(alpha) << 24)
   a = Ref(Skia.sk_rect_t(0f0, 0f0, Float32(src_w), Float32(src_h)))
   b = Ref(Skia.sk_rect_t(Float32(dx), Float32(dy), Float32(dx + dw), Float32(dy + dh)))
   Skia.sk_canvas_draw_image_rect(ctx, img, a, b, Ref(LINEAR_SAMPLING), paint, Skia.SRC_RECT_CONSTRAINT_FAST)
