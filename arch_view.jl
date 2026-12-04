@@ -1,6 +1,6 @@
 @use "github.com/jkroso/Prospects.jl" @def
 @use "github.com/jkroso/MiniFB.jl" KeyPress KeyRelease Keys onkey
-@use "github.com/jkroso/UI.jl" Box Stack Column Row Scroll Text Icon SemanticUI GrowType Alignment WrapMode width height padding background border radius shadow px describe handled window_of ishovered cursor redraw_in! rect STLViewer show!
+@use "github.com/jkroso/UI.jl" Box Stack Column Row Scroll Text Icon SemanticUI GrowType Alignment WrapMode width height padding background border radius shadow px describe handled window_of ishovered cursor redraw_in! rect STLViewer show! fit_model!
 @use SHA: sha256
 @use Colors: @colorant_str, RGBA
 @use "./model" RoomInfo LintIssue GlbData PlanResult
@@ -802,9 +802,7 @@ fit_3d!(v::ArchView) = begin
   # As big as the view, and the panels' places, when it was last drawn
   w, h = get(v.parts, :size, (0.0, 0.0))
   (s === nothing || w <= 0.0 || h <= 0.0) && return v
-  top, right, bottom, left = v.canvas.insets
-  s.zoom = clamp(min((w - left - right) / w, (h - top - bottom) / h), 0.3, 1.0)
-  s.shift = ((left - right) / 2, (top - bottom) / 2)
+  fit_model!(s, w, h; insets=v.canvas.insets)
   v
 end
 
