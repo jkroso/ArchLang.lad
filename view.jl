@@ -786,15 +786,10 @@ end
 install_methods!(L::Module) = begin
   METHODS_LADDER[] === L && return nothing
   Core.eval(@__MODULE__, quote
-    $L.has_file_view(::ArchFile) = true
-    $L.file_view_label(::ArchFile) = "the floor plan for the file"
     $L.entry_icon(::ArchFile) = "grid-1x2"
     $L.page_view(e, o::ArchFile) = arch_file_view(e, string(o.path))
     $L.page_covers(e, ::ArchFile) = true
     $L.page_edited(e, o::ArchFile) = arch_file_edited(e, string(o.path))
-    $L.leave_file_view!(e, o::ArchFile) = arch_leave_file!(e, string(o.path))
-    $L.reload_file_view!(e, o::ArchFile) = arch_reload_file!(e, string(o.path))
-    $L.file_preview(l, o::ArchFile, note) = arch_file_preview(l, o, note)
     $L.owner_key!(v::ArchView, e, w, K, command, select) = handle_code_key!(v, e, w, K, command, select)
 
     $L.block_name(::Type{ArchView}) = "Floor Plan"
@@ -823,12 +818,19 @@ install_methods!(L::Module) = begin
     $L.works_here(e, ::Val{:lint_arch}) = has_active_arch(e)
     $L.works_here(e, ::Val{:finish_arch}) = has_active_arch(e)
   end)
+  # General FS.File extension hooks (Ladder >= 0.7.1)
+  isdefined(L, :has_file_view) && Core.eval(@__MODULE__, :($L.has_file_view(::ArchFile) = true))
+  isdefined(L, :file_view_label) && Core.eval(@__MODULE__, :($L.file_view_label(::ArchFile) = "the floor plan for the file"))
+  isdefined(L, :leave_file_view!) && Core.eval(@__MODULE__, :($L.leave_file_view!(e, o::ArchFile) = arch_leave_file!(e, string(o.path))))
+  isdefined(L, :reload_file_view!) && Core.eval(@__MODULE__, :($L.reload_file_view!(e, o::ArchFile) = arch_reload_file!(e, string(o.path))))
+  isdefined(L, :file_preview) && Core.eval(@__MODULE__, :($L.file_preview(l, o::ArchFile, note) = arch_file_preview(l, o, note)))
   METHODS_LADDER[] = L
   nothing
 end
 
 register_runtime!(L::Module) = begin
-  L.register_language!(("arch", "archlang"), archlang_language(L))
+  isdefined(L, :register_language!) && isdefined(L, :Language) &&
+    L.register_language!(("arch", "archlang"), archlang_language(L))
   L.BLOCKS["archlang"] = ArchView
   L.BLOCKS["arch"] = ArchView
   isdefined(L, :add_insert!) && L.add_insert!("Floor Plan", starter_block_lines(), starter_block_caret())
