@@ -24,14 +24,14 @@ plan "Studio" {
 }
 ```
 
-Total floor area: !`total_area` across !`room_count` rooms (Living: !`living_area`, Kitchen: !`kitchen_area`, Bath: !`bath_area`).
+Total floor area: !`studio.area` across !`length(studio.rooms)` rooms (Living: !`studio.rooms.living.area`, Kitchen: !`studio.rooms.kitchen.area`, Bath: !`studio.rooms.bath.area`).
 
 ## Cost Estimate
 
 ```sheet
-Build rate ($/m²) | 2800
-Living fitout     | living_area / m^2 * Build_rate
-Kitchen fitout    | kitchen_area / m^2 * 3600
-Bath fitout       | bath_area / m^2 * 4200
-Total estimate    | Living_fitout + Kitchen_fitout + Bath_fitout
+Build rate =     2800USD/m^2
+Living fitout =  studio.rooms.living.area * Build rate
+Kitchen fitout = studio.rooms.kitchen.area * 3600USD/m^2
+Bath fitout =    studio.rooms.bath.area * 4200USD/m^2
+Total estimate = Living fitout + Kitchen fitout + Bath fitout
 ```

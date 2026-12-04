@@ -233,29 +233,28 @@ Living share = living_area / total_area
       @test K.block_names_version(ArchLang.ArchView, e, 1) == v.result_version
       @test K.block_names_version(ArchLang.ArchView, e, 1) > UInt(0)
 
-      # block_names returns valid metrics with Units.jl-compatible m^2 and m units
+      # block_names exposes a single NamedTuple under the plan's slugified title
       bnames = K.block_names(ArchLang.ArchView, e, block_body, 1)
-      nmap = Dict(bnames)
-      @test haskey(nmap, "total_area") && endswith(nmap["total_area"], "m^2")
-      @test haskey(nmap, "net_area") && endswith(nmap["net_area"], "m^2")
-      @test nmap["room_count"] == "3"
-      @test haskey(nmap, "living_area") && endswith(nmap["living_area"], "m^2")
-      @test haskey(nmap, "living_width") && endswith(nmap["living_width"], "m")
-      @test haskey(nmap, "living_depth") && endswith(nmap["living_depth"], "m")
-      @test haskey(nmap, "kitchen_area")
-      @test haskey(nmap, "bath_area")
+      @test length(bnames) == 1
+      @test bnames[1][1] == "flat"
+      @test occursin("area =", bnames[1][2])
+      @test occursin("rooms = (living =", bnames[1][2])
 
-      # Ladder's own inline sum evaluator evaluates total_area, living_area, and total_area * 2400 cleanly!
+      # Ladder's own inline sum evaluator evaluates flat.area, flat.rooms.living.area, length(flat.rooms), and flat.area * 2400 cleanly!
       K.inline_given!(e)
-      ta_text, ta_failed = K.made(e, "total_area", 1)
-      la_text, la_failed = K.made(e, "living_area", 1)
-      cost_text, cost_failed = K.made(e, "total_area * 2400", 1)
+      ta_text, ta_failed = K.made(e, "flat.area", 1)
+      la_text, la_failed = K.made(e, "flat.rooms.living.area", 1)
+      rc_text, rc_failed = K.made(e, "length(flat.rooms)", 1)
+      lw_text, lw_failed = K.made(e, "flat.rooms.living.width", 1)
+      cost_text, cost_failed = K.made(e, "flat.area * 2400", 1)
       @test !ta_failed && occursin("m²", ta_text)
       @test !la_failed && occursin("m²", la_text)
+      @test !rc_failed && rc_text == "3"
+      @test !lw_failed && occursin("m", lw_text)
       @test !cost_failed && !isempty(cost_text)
 
-      # Ladder's sheet evaluator works with block_names
-      sheet_res = tally([("Build", "total_area / m^2 * 2400"), ("Share", "living_area / total_area")]; given=bnames)
+      # Ladder's sheet evaluator works with the single structured binding
+      sheet_res = tally([("Build", "flat.area / m^2 * 2400"), ("Share", "flat.rooms.living.area / flat.area"), ("Doors", "flat.doors")]; given=bnames)
       @test all(r -> !r.failed, sheet_res)
 
       # block_tables! populates the Rooms schedule table via page_tables(e)
@@ -291,9 +290,10 @@ Living share = living_area / total_area
       K.full!(v, false)
       @test v.full == false && v.canvas.full == false
 
-      # Duplicate room label deduplication in plan_block_names
+      # Duplicate room label deduplication, single-room trailing comma, and empty-title fallback in plan_block_names
       dup_res = PlanResult(
         ok=true,
+        title="",
         total_area_m2=24.0,
         net_area_m2=22.0,
         room_count=2,
@@ -302,9 +302,29 @@ Living share = living_area / total_area
           RoomInfo(id="b2", label="Bedroom", w=4000.0, h=3000.0, area_m2=12.0),
         ],
       )
-      dup_map = Dict(ArchLang.plan_block_names(dup_res))
-      @test dup_map["bedroom_area"] == "12m^2"
-      @test dup_map["bedroom_2_area"] == "12m^2"
+      dup_names = ArchLang.plan_block_names(dup_res)
+      @test length(dup_names) == 1 && dup_names[1][1] == "plan"
+      dup_sheet = tally([("B1", "plan.rooms.bedroom.area"), ("B2", "plan.rooms.bedroom_2.area")]; given=dup_names)
+      @test all(r -> !r.failed, dup_sheet)
+
+      one_room = PlanResult(
+        ok=true,
+        title="Cabin",
+        total_area_m2=16.0,
+        net_area_m2=14.5,
+        room_count=1,
+        rooms=[RoomInfo(id="main", label="Main", w=4000.0, h=4000.0, area_m2=16.0)],
+      )
+      one_names = ArchLang.plan_block_names(one_room)
+      @test length(one_names) == 1 && one_names[1][1] == "cabin"
+      one_sheet = tally([("A", "cabin.rooms.main.area"), ("N", "length(cabin.rooms)")]; given=one_names)
+      @test all(r -> !r.failed, one_sheet)
+
+      empty_rooms = PlanResult(ok=true, title="Shell", total_area_m2=0.0, net_area_m2=0.0, room_count=0, rooms=RoomInfo[])
+      empty_names = ArchLang.plan_block_names(empty_rooms)
+      @test length(empty_names) == 1 && empty_names[1][1] == "shell"
+      empty_sheet = tally([("N", "length(shell.rooms)")]; given=empty_names)
+      @test all(r -> !r.failed, empty_sheet)
 
       # arch_block_lang resolves ```arch accurately via :block_registry even when lines shift above
       arch_md = joinpath(dir, "short_fence.md")

@@ -76,25 +76,29 @@ cached_plan_for_source(src::AbstractString) = begin
   Engine.cache_get(Engine.COMPILE_CACHE, Engine.source_hash(s))
 end
 
-"Build Ladder sheet/inline-sum `(name, expr)` bindings from a compiled `PlanResult`."
+plan_var_name(res::PlanResult) = begin
+  t = strip(res.title)
+  isempty(t) && return "plan"
+  s = slugify_room(t)
+  s == "room" && !occursin(r"room"i, t) ? "plan" : s
+end
+
+"Build a single structured Ladder sheet/inline-sum `(name, expr)` NamedTuple binding from a compiled `PlanResult`."
 plan_block_names(res::Union{Nothing,PlanResult}) = begin
   (res === nothing || !res.ok) && return Tuple{String,String}[]
-  out = Tuple{String,String}[
-    ("total_area", "$(format_metric(res.total_area_m2))m^2"),
-    ("net_area", "$(format_metric(res.net_area_m2))m^2"),
-    ("room_count", string(res.room_count)),
-  ]
   used = Dict{String,Int}()
+  room_entries = String[]
   for r in res.rooms
     base = slugify_room(isempty(r.label) ? r.id : r.label)
     cnt = get(used, base, 0) + 1
     used[base] = cnt
     slug = cnt == 1 ? base : "$(base)_$(cnt)"
-    push!(out, ("$(slug)_area", "$(format_metric(r.area_m2))m^2"))
-    push!(out, ("$(slug)_width", "$(format_metric(r.w / 1000.0; digits=3))m"))
-    push!(out, ("$(slug)_depth", "$(format_metric(r.h / 1000.0; digits=3))m"))
+    entry = "$(slug) = (area = $(format_metric(r.area_m2))m^2, net_area = $(format_metric(r.net_area_m2))m^2, width = $(format_metric(r.w / 1000.0; digits=3))m, depth = $(format_metric(r.h / 1000.0; digits=3))m, doors = $(r.doors), windows = $(r.windows))"
+    push!(room_entries, entry)
   end
-  out
+  rooms_expr = isempty(room_entries) ? "NamedTuple()" : "(" * join(room_entries, ", ") * ",)"
+  expr = "(area = $(format_metric(res.total_area_m2))m^2, net_area = $(format_metric(res.net_area_m2))m^2, doors = $(res.door_count), windows = $(res.window_count), rooms = $(rooms_expr))"
+  Tuple{String,String}[(plan_var_name(res), expr)]
 end
 
 "Build a headed room schedule table `Vector{Vector{String}}` from a compiled `PlanResult`."
