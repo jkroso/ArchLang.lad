@@ -154,14 +154,22 @@ plan "Broken" {
   end
 
   @testset "compile_glb_sync" begin
-    glb = E.compile_glb_sync(VALID_PLAN)
-    @test glb isa Vector{UInt8}
-    @test length(glb) > 1000
-    @test glb[1:4] == Vector{UInt8}(codeunits("glTF"))
+    glb_open = E.compile_glb_sync(VALID_PLAN)
+    @test glb_open isa Vector{UInt8}
+    @test length(glb_open) > 1000
+    @test glb_open[1:4] == Vector{UInt8}(codeunits("glTF"))
+
+    # Roof-on GLB is larger and cached separately from default open-interior GLB
+    glb_roof = E.compile_glb_sync(VALID_PLAN; roof=true)
+    @test glb_roof isa Vector{UInt8}
+    @test glb_roof[1:4] == Vector{UInt8}(codeunits("glTF"))
+    @test length(glb_roof) > length(glb_open)
+    @test E.compile_glb_sync(VALID_PLAN; roof=false) === glb_open
+    @test E.compile_glb_sync(VALID_PLAN; roof=true) === glb_roof
 
     # Cache hit
     glb2 = E.compile_glb_sync(VALID_PLAN)
-    @test glb2 === glb
+    @test glb2 === glb_open
   end
 
   @testset "export_file_sync" begin

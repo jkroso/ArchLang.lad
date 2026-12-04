@@ -478,7 +478,7 @@ async function handleCompile(req) {
   };
 }
 
-async function buildGlbBuffer(source) {
+async function buildGlbBuffer(source, opts = {}) {
   const { adaptPlan, buildMesh, writeGlb } = await loadArchLang3d();
   const a3 = adaptPlan(source);
   if (!a3 || !a3.ok) {
@@ -488,14 +488,19 @@ async function buildGlbBuffer(source) {
       "3D adaptation refused plan";
     throw new Error(msg);
   }
-  const mesh = buildMesh(a3.scene);
+  const includeRoof = opts?.roof !== false;
+  const rawMesh = buildMesh(a3.scene);
+  const mesh = includeRoof
+    ? rawMesh
+    : { ...rawMesh, nodes: rawMesh.nodes.filter((n) => n.kind !== "roof") };
   const glbBytes = await writeGlb(mesh);
   return Buffer.from(glbBytes);
 }
 
 async function handleCompileGlb(req) {
   const source = typeof req.source === "string" ? req.source : "";
-  const buf = await buildGlbBuffer(source);
+  const opts = req.options && typeof req.options === "object" ? req.options : {};
+  const buf = await buildGlbBuffer(source, opts);
   return {
     glb_base64: buf.toString("base64"),
     byte_length: buf.byteLength,
@@ -515,7 +520,8 @@ async function handleExport(req) {
 
   let buf;
   if (format === "glb") {
-    buf = await buildGlbBuffer(source);
+    const opts = req.options && typeof req.options === "object" ? req.options : {};
+    buf = await buildGlbBuffer(source, opts);
   } else {
     const A = await loadArchLang();
     const comp = A.compile(source, { annotate: true });

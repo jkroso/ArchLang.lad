@@ -434,7 +434,8 @@ try
         @test wait_for!(() -> !v.compiling, v)
       end
 
-      # 4. Mode switching (:plan2d -> :plan3d -> :split) and lazy GLB trigger
+      # 4. Mode switching (:plan2d -> :plan3d -> :split), lazy GLB trigger, and Roof toggle
+      @test v.show_roof == false
       @test v.glb_bytes === nothing && isempty(v.glb_requested_hash)
       set_mode!(v, :plan3d)
       @test needs_3d(v)
@@ -442,11 +443,22 @@ try
       tick!(v)
       @test v.glb_loading || v.glb_bytes !== nothing
       @test wait_for!(() -> !v.glb_loading && v.glb_bytes !== nothing, v; timeout=15.0)
-      @test v.glb_bytes[1:4] == Vector{UInt8}(codeunits("glTF"))
+      glb_open = v.glb_bytes
+      @test glb_open[1:4] == Vector{UInt8}(codeunits("glTF"))
       @test v.viewer3d isa STLViewer
       @test v.viewer3d.fill == true
       @test isempty(v.glb_error)
       @test describe(v) !== nothing
+
+      # Toggling Roof on builds the roofed GLB; toggling off switches back to cutaway interior
+      act!(v, :toggle_roof)
+      @test v.show_roof == true
+      @test wait_for!(() -> !v.glb_loading && v.glb_bytes !== glb_open, v; timeout=15.0)
+      glb_roof = v.glb_bytes
+      @test length(glb_roof) > length(glb_open)
+      act!(v, :toggle_roof)
+      @test v.show_roof == false
+      @test wait_for!(() -> !v.glb_loading && v.glb_bytes === glb_open, v; timeout=15.0)
 
       # Inline block mode sets STLViewer.fill = false so page wheel scrolling isn't hijacked;
       # existing 3D model + non-empty glb_error renders warning banner cleanly.

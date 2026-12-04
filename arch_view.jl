@@ -55,6 +55,7 @@ source_hash_hex(s::AbstractString) = bytes2hex(sha256(String(s)))
   glb_bytes::Union{Nothing,Vector{UInt8}} = nothing
   glb_loading::Bool = false
   glb_error::String = ""
+  show_roof::Bool = false
   code_sub::Any = nothing
   code_sync_ver::Int = -1
   code_took::Bool = false
@@ -179,14 +180,17 @@ dispatch_compile!(v::ArchView) = begin
   v
 end
 
+glb_key(v::ArchView, src::AbstractString=v.source) = source_hash_hex(src) * (v.show_roof ? ":roof" : ":open")
+
 dispatch_glb!(v::ArchView, h::String) = begin
   rt_ok, deps_ok = env_status(v)
   (rt_ok && deps_ok) || return v
   src = v.source
+  roof = v.show_roof
   v.glb_loading = true
   v.glb_requested_hash = h
   v.glb_error = ""
-  request_glb!(objectid(v), src) do bytes, err
+  request_glb!(objectid(v), src; roof=roof) do bytes, err
     lock(v.pending_lock) do
       v.pending_glb[] = (h, bytes, err)
     end
@@ -360,13 +364,14 @@ export_plan!(v::ArchView, format::Symbol, outpath::AbstractString; in_window=not
   fmt = Symbol(lowercase(String(format)))
   src = v.source
   src_h = source_hash_hex(src)
+  roof = v.show_roof
   dest = abspath(String(outpath))
   active = active_result(v)
   v.exporting += 1
   Threads.@spawn begin
     item = try
       try
-        export_file_sync(src, dest, fmt)
+        export_file_sync(src, dest, fmt; roof=roof)
         (kind=:ok, fmt=fmt, path=dest, svg="", in_window=in_window, err="")
       catch err
         if fmt === :png
@@ -444,13 +449,13 @@ tick!(v::ArchView, e=nothing) = begin
     x
   end
   if got_glb !== nothing
-    src_hash, bytes, err = got_glb
+    g_key, bytes, err = got_glb
     if isempty(strip(v.source))
       v.glb_loading = false
-    elseif src_hash == source_hash_hex(v.source)
+    elseif g_key == glb_key(v)
       v.glb_loading = false
       if bytes isa Vector{UInt8} && !isempty(bytes)
-        v.glb_hash = src_hash
+        v.glb_hash = g_key
         v.glb_bytes = bytes
         v.glb_error = ""
         viewer = ensure_viewer3d!(v)
@@ -458,7 +463,7 @@ tick!(v::ArchView, e=nothing) = begin
       else
         v.glb_error = err === nothing ? "Could not generate 3D model" : sprint(showerror, err)
       end
-    elseif src_hash == v.glb_requested_hash
+    elseif g_key == v.glb_requested_hash
       v.glb_loading = false
     end
   end
@@ -523,7 +528,7 @@ tick!(v::ArchView, e=nothing) = begin
 
   # 6. Lazy 3D GLB compilation only when 3D view is actually visible
   if needs_3d(v) && !isempty(strip(v.source)) && !v.glb_loading
-    h = source_hash_hex(v.source)
+    h = glb_key(v)
     if v.glb_hash != h && v.glb_requested_hash != h
       if v.result === nothing || v.result.ok
         dispatch_glb!(v, h)
@@ -561,11 +566,17 @@ act!(v::ArchView, action, w=nothing) = begin
     v.canvas.full = v.full
   elseif action === :install_deps
     start_install_deps!(v)
+  elseif action === :toggle_roof
+    v.show_roof = !v.show_roof
+    v.glb_requested_hash = ""
+    v.glb_error = ""
+    if needs_3d(v) && !isempty(strip(v.source))
+      dispatch_glb!(v, glb_key(v))
+    end
   elseif action === :retry_3d
     v.glb_requested_hash = ""
     v.glb_error = ""
-    h = source_hash_hex(v.source)
-    isempty(strip(v.source)) || dispatch_glb!(v, h)
+    isempty(strip(v.source)) || dispatch_glb!(v, glb_key(v))
   elseif action isa Tuple && action[1] === :mode
     set_mode!(v, action[2])
   elseif action isa Tuple && action[1] === :split_sub
@@ -797,6 +808,9 @@ arch_toolbar(v::ArchView) = begin
     arch_btn!(v, :split_2d, (:split_sub, :plan2d); words="2D", on=v.split_sub === :plan2d),
     arch_btn!(v, :split_3d, (:split_sub, :plan3d); words="3D", on=v.split_sub === :plan3d),
   ) : ()
+  roof_btn = needs_3d(v) ? (
+    arch_btn!(v, :roof, :toggle_roof; words="Roof", on=v.show_roof),
+  ) : ()
   full_btn = v.block_mode ? (
     arch_btn!(v, :full, :toggle_full; icon=v.full ? "fullscreen-exit" : "arrows-fullscreen"),
   ) : ()
@@ -806,6 +820,7 @@ arch_toolbar(v::ArchView) = begin
       arch_btn!(v, :mode_3d, (:mode, :plan3d); words="3D", on=v.mode === :plan3d),
       arch_btn!(v, :mode_split, (:mode, :split); words="Split", on=v.mode === :split),
       split_toggle...,
+      roof_btn...,
       Box(fixed_w(6px)),
       (isempty(summary) ? () : (ui_label(summary, 12px; color=pal.dim),))...,
       (v.compiling ? (ui_label("Compiling…", 11px; color=pal.faint),) : ())...,

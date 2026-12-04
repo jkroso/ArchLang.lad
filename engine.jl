@@ -18,6 +18,7 @@ end
 @def mutable struct CoalesceSlot
   source::String = ""
   callback::Any = nothing
+  runner::Any = nothing
   active::Bool = false
   dirty::Bool = false
 end
@@ -187,23 +188,30 @@ compile_sync(source::AbstractString; options=nothing)::PlanResult = begin
   res
 end
 
-compile_glb_sync(source::AbstractString)::Vector{UInt8} = begin
+glb_cache_key(src::AbstractString, roof::Bool) = source_hash(src) * (roof ? ":roof" : ":open")
+
+compile_glb_sync(source::AbstractString; roof::Bool=false)::Vector{UInt8} = begin
   src = String(source)
-  key = source_hash(src)
+  key = glb_cache_key(src, roof)
   cached = cache_get(GLB_CACHE, key)
   cached !== nothing && return cached
-  data = call_worker("compile_glb", Dict{String,Any}("source" => src))
+  payload = Dict{String,Any}("source" => src, "options" => Dict{String,Any}("roof" => roof))
+  data = call_worker("compile_glb", payload)
   bytes = base64decode(String(data["glb_base64"]))
   cache_put!(GLB_CACHE, GLB_ORDER, MAX_GLB_CACHE, key, bytes)
   bytes
 end
 
-export_file_sync(source::AbstractString, path::AbstractString, format::Union{AbstractString,Symbol}) =
-  call_worker("export", Dict{String,Any}(
+export_file_sync(source::AbstractString, path::AbstractString, format::Union{AbstractString,Symbol}; roof::Bool=true) = begin
+  fmt = lowercase(String(format))
+  payload = Dict{String,Any}(
     "source" => String(source),
     "path" => abspath(String(path)),
-    "format" => lowercase(String(format)),
-  ))
+    "format" => fmt,
+  )
+  fmt == "glb" && (payload["options"] = Dict{String,Any}("roof" => roof))
+  call_worker("export", payload)
+end
 
 finish_sync(source::AbstractString) = begin
   data = call_worker("finish", Dict{String,Any}("source" => String(source)))
@@ -234,6 +242,7 @@ enqueue_job!(jobs::Dict{Any,CoalesceSlot}, key, source::AbstractString, on_done,
     slot = get!(jobs, key) do; CoalesceSlot() end
     slot.source = String(source)
     slot.callback = on_done
+    slot.runner = runner
     slot.dirty = true
     if slot.active
       false
@@ -247,24 +256,25 @@ enqueue_job!(jobs::Dict{Any,CoalesceSlot}, key, source::AbstractString, on_done,
     released = false
     try
       while true
-        src, cb = lock(JOBS_LOCK) do
+        src, cb, run_fn = lock(JOBS_LOCK) do
           slot = jobs[key]
           if !slot.dirty
             slot.active = false
             slot.callback = nothing
+            slot.runner = nothing
             slot.source = ""
             delete!(jobs, key)
             released = true
-            return (nothing, nothing)
+            return (nothing, nothing, nothing)
           end
           slot.dirty = false
-          (slot.source, slot.callback)
+          (slot.source, slot.callback, slot.runner)
         end
         src === nothing && break
         val = nothing
         err = nothing
         try
-          val = runner(src)
+          val = run_fn(src)
         catch e
           err = e
           val = fallback_on_err(e)
@@ -282,6 +292,7 @@ enqueue_job!(jobs::Dict{Any,CoalesceSlot}, key, source::AbstractString, on_done,
             slot.active = false
             if !slot.dirty
               slot.callback = nothing
+              slot.runner = nothing
               slot.source = ""
               delete!(jobs, key)
             end
@@ -303,10 +314,10 @@ request_compile!(on_done::Function, key, source::AbstractString) =
 request_compile!(key, source::AbstractString, on_done::Function) =
   enqueue_job!(COMPILE_JOBS, key, source, on_done, compile_sync, worker_error_result)
 
-request_glb!(on_done::Function, key, source::AbstractString) =
-  enqueue_job!(GLB_JOBS, key, source, on_done, compile_glb_sync, _ -> nothing)
-request_glb!(key, source::AbstractString, on_done::Function) =
-  enqueue_job!(GLB_JOBS, key, source, on_done, compile_glb_sync, _ -> nothing)
+request_glb!(on_done::Function, key, source::AbstractString; roof::Bool=false) =
+  enqueue_job!(GLB_JOBS, key, source, on_done, src -> compile_glb_sync(src; roof=roof), _ -> nothing)
+request_glb!(key, source::AbstractString, on_done::Function; roof::Bool=false) =
+  enqueue_job!(GLB_JOBS, key, source, on_done, src -> compile_glb_sync(src; roof=roof), _ -> nothing)
 
 install_env_path(bin::AbstractString) = begin
   dirs = String[dirname(bin)]
