@@ -250,12 +250,33 @@ const YEARS = Dict{String,Yearly.Loads}()
 "The loads of the year that the block `v` last got, or nothing"
 year_of(v::ArchView) = (y = get(v.parts, :year, nothing); y === nothing ? nothing : y[2])
 
+"True when the file at `path` is a weather file in EnergyPlus's EPW format, by how it starts"
+isweather(path::AbstractString) = isfile(path) && open(io -> String(read(io, 9)), path) == "LOCATION,"
+
+"""
+The weather file that the page of the editor `e` loads from the web, or "". It is the copy that
+Ladder keeps of what the page's first `load` block with a weather file's address got. The block's
+`from` is the address of a file in EnergyPlus's EPW format.
+"""
+loaded_weather(e) = begin
+  has_ladder() || return ""
+  L = ladder()
+  (isdefined(L, :FilterView) && isdefined(L, :load_url) && isdefined(L, :load_copy)) || return ""
+  blocks = sort!([n for n in values(e.nodes) if n isa L.FilterView && !isempty(L.load_url(n))]; by=n -> n.n)
+  for b in blocks
+    copy = L.load_copy(L.load_url(b))
+    isweather(copy) && return String(copy)
+  end
+  ""
+end
+
 """
 Get the year's heating and cooling of the plan of the block `v`, for the sums of its page,
-the page of the editor `e`. The page says where the house is, with two values. `Weather file`
-is the path of a weather file in EnergyPlus's EPW format, from the page's folder. `Climate zone`
-is the building code's climate zone. With no weather file, the plan has no year. The year runs
-in the background, and the plan keeps the loads that it had until the new ones are there.
+the page of the editor `e`. The page says where the house is. Its weather is a file in
+EnergyPlus's EPW format: the row `Weather file` of a sheet names its path, from the page's
+folder, or else a `load` block gets it from a web address. `Climate zone` is the building
+code's climate zone. With no weather, the plan has no year. The year runs in the background,
+and the plan keeps the loads that it had until the new ones are there.
 """
 take_year!(v::ArchView, e) = begin
   res = active_result(v)
@@ -263,7 +284,9 @@ take_year!(v::ArchView, e) = begin
   page = values_of_page(e; besides=(plan_var_name(res),))
   page === nothing && return v
   file = get(page[1], "weather_file", nothing)
-  if !(file isa AbstractString) || isempty(strip(file))
+  named = file isa AbstractString && !isempty(strip(file))
+  loaded = named ? "" : loaded_weather(e)
+  if !named && isempty(loaded)
     haskey(v.parts, :year) && (delete!(v.parts, :year); delete!(YEARS, v.source); v.result_version += UInt(1))
     delete!(v.parts, :year_wanted)
     notify_untoast!((:archlang_year, objectid(v)))
@@ -273,7 +296,7 @@ take_year!(v::ArchView, e) = begin
   res.source_hash == source_hash_hex(text) || return v # the plan is still on its way through the compiler
   zone = get(page[1], "climate_zone", 0)
   zone = zone isa Real && isfinite(zone) && 1 <= zone <= 8 ? round(Int, zone) : 0
-  weather = expanduser(String(strip(file)))
+  weather = named ? expanduser(String(strip(file))) : loaded
   isabspath(weather) || (weather = normpath(joinpath(dirname(e.buf.path), weather)))
   fabric = Fabric(text)
   key = Yearly.key(text, weather, zone, fabric)
@@ -979,4 +1002,4 @@ end
 export ArchFile, ArchExportFormat, ARCH_EXPORT_FORMATS,
        plan_block_names, room_schedule_rows, active_arch_view, has_active_arch, arch_block_lang,
        export_arch!, lint_arch!, finish_arch!, new_floor_plan!, install_archlang_compiler!,
-       archlang_tick!, clear_preview_jobs!, get_preview_job, register!, take_year!, year_of
+       archlang_tick!, clear_preview_jobs!, get_preview_job, register!, take_year!, year_of, loaded_weather, isweather

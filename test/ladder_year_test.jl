@@ -11,7 +11,7 @@
 @use "/Users/jake/Desktop/JuliaLang/Ladder/test/drive" drive
 @use "../main" => ArchLang
 @use "../arch_view" ArchView
-@use "../view" year_of plan_block_names
+@use "../view" year_of plan_block_names loaded_weather isweather
 @use "../loads" => Yearly
 @use "../energyplus" find_energyplus
 @use "../model" PlanResult RoomInfo
@@ -86,6 +86,7 @@ if isfile(epw)
     v = only(views())
     @test wait!(() -> year_of(v) !== nothing)
     y = year_of(v)
+    global first_year = y
     @test isempty(y.error) && length(y.heating) == 3 && y.heating[3] == 0 && all(y.heating[1:2] .> 0)
     @test y.heated ≈ 4.6 * 4 + 3.2 * 4 && y.reference_heating > 0
     # the sums of the page have the loads, with their unit
@@ -121,6 +122,30 @@ if isfile(epw)
     K.edit!(e.buf, (j, 0), (j, length(e.buf.lines[j])), "Suburb = \"Golden\"")
     @test wait!(() -> year_of(v) === nothing && isempty(toasts()); n=200)
   end
+
+  # A `load` block gets the weather from a web address. The test stands in for the server, so it uses no network
+  K.LOAD_CACHE[] = mktempdir()
+  asked = String[]
+  K.LOAD_GETTER[] = (url, key, out) -> (push!(asked, url); cp(epw, out; force=true); () -> (nokey=false, code=200, type="application/octet-stream", body=out, error=""))
+  loaded = joinpath(dir, "loaded.md")
+  write(loaded, replace(PAGE, "Weather file = \"golden.epw\"\n" => "", "# Studio\n" => "# Studio\n\n```load\nfrom: https://weather.example/golden.epw\n```\n"))
+  e2 = K.build_editor(loaded)
+  w2 = Window(e2, size=(1300px, 900px))
+  frames2 = drive(w2).frames
+  wait2!(pred; n=3000) = (for _ in 1:n; frames2(1); pred() && return true; sleep(0.02); end; false)
+  @testset "a load block's weather file gives the plan a year" begin
+    views2() = [n for n in values(e2.nodes) if n isa ArchView]
+    @test wait2!(() -> !isempty(views2()) && year_of(only(views2())) !== nothing)
+    @test asked == ["https://weather.example/golden.epw"]
+    y2 = year_of(only(views2()))
+    # the same plan and the same weather as the first page's first year, so the loads come from its file
+    @test isempty(y2.error) && y2.heating == first_year.heating && y2.reference_heating == first_year.reference_heating
+    @test wait2!(() -> haskey(K.page_values(e2)[1], "heating"))
+    @test K.page_values(e2)[1]["heating"] ≈ round(sum(y2.heating)) * MJ
+    # a load block of rows that are no weather file gives no year
+    @test !isweather(path) && isweather(epw) && loaded_weather(e) == ""
+  end
+  K.LOAD_GETTER[] = K.get_rows
 else
   @info "EnergyPlus is not installed, so its tests did not run"
 end

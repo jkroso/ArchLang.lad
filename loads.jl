@@ -28,11 +28,25 @@ end
 "The climate zone that has a reference house in reference.jl"
 const WITH_REFERENCE = 7
 
-"A name for the year of this plan's text, weather, climate zone and fabric"
-key(source::AbstractString, weather::AbstractString, zone::Integer, fabric::Fabric) = begin
-  stamp = isfile(weather) ? string(mtime(weather), ":", filesize(weather)) : ""
-  bytes2hex(sha256(join((source, weather, stamp, zone, (getfield(fabric, k) for k in fieldnames(Fabric))...), '\0')))[1:24]
+const STAMPS = Dict{String,Tuple{Float64,Int,String}}()
+"""
+A name for what a weather file holds, so that the same weather at another path, or in a newer
+copy, is the same weather. A file that isn't there has its path as its name.
+"""
+stamp(weather::AbstractString) = begin
+  isfile(weather) || return "none at " * weather
+  at, size = mtime(weather), filesize(weather)
+  had = get(STAMPS, weather, nothing)
+  had !== nothing && had[1] == at && had[2] == size && return had[3]
+  s = bytes2hex(open(sha256, weather))
+  length(STAMPS) > 64 && empty!(STAMPS)
+  STAMPS[weather] = (at, size, s)
+  s
 end
+
+"A name for the year of this plan's text, weather, climate zone and fabric"
+key(source::AbstractString, weather::AbstractString, zone::Integer, fabric::Fabric) =
+  bytes2hex(sha256(join((source, stamp(weather), zone, (getfield(fabric, k) for k in fieldnames(Fabric))...), '\0')))[1:24]
 
 folder() = joinpath(tempdir(), "archlang_ladder_loads")
 const KNOWN = Dict{String,Loads}()

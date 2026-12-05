@@ -1,21 +1,18 @@
 # The example house, with its year
 
-This page names a weather file, so the plan below has a year of heating and cooling. EnergyPlus runs it in the background. The sums fill in after about 20 seconds the first time. Change the plan or a value in the first two sheets, and the sums change when the new year has run.
-
-Do these three steps first:
-
-1. Install EnergyPlus from [energyplus.net](https://energyplus.net).
-2. Get a weather file for Canberra in EnergyPlus's EPW format, such as the one at [climate.onebuilding.org](https://climate.onebuilding.org).
-3. Save the file as `canberra.epw` in this page's folder.
-
-The weather file is not in the repository, because its site gives no licence to copy it. Without the file, a message at the corner of the window says so, and each sum shows "!".
+The `load` block below gets a year of Canberra's weather from the web, so the plan has a year of heating and cooling. EnergyPlus runs it in the background, and it must be installed: get it from [energyplus.net](https://energyplus.net). The sums fill in after about 20 seconds the first time. Change the plan or a value in the sheets, and the sums change when the new year has run.
 
 ## Where the house is
+
+The weather is a file in EnergyPlus's EPW format. This one is a typical year at Canberra Airport, from EnergyPlus's own store of weather files. A plan takes its weather from the first `load` block on the page that gets such a file.
+
+```load
+from: https://energyplus-weather.s3.amazonaws.com/southwest_pacific_wmo_region_5/AUS/AUS_ACT.Canberra.Airport.949260_RMY/AUS_ACT.Canberra.Airport.949260_RMY.epw
+```
 
 `Climate zone` is the building code's climate zone. Climate zone 7 also runs the code's reference house, which gives the plan `reference.heating` and `reference.cooling`.
 
 ```sheet
-Weather file = "canberra.epw"
 Climate zone = 7
 ```
 
