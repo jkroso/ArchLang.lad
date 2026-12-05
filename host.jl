@@ -1,6 +1,6 @@
-@use "github.com/jkroso/UI.jl" Text WrapMode px image_source forget_image!
-@use "github.com/jkroso/UI.jl/Interface/objc" libobjc cls sel msg nsstring jstring with_pool
-@use "github.com/jkroso/MiniFB.jl" Keys
+@use "github.com/jkroso/UI.jl" Text WrapMode px forget_image!
+@use "github.com/jkroso/MiniFB.jl/skia" sk_color measure_text
+@use "github.com/jkroso/UI.jl" skia_font
 @use Skia
 @use Colors: @colorant_str, RGBA
 
@@ -40,6 +40,8 @@ const FALLBACK_PALETTE = (
 const DEFAULT_SANS = isfile("/System/Library/Fonts/SFNS.ttf") ? ".SF NS" : "Helvetica"
 const DEFAULT_MONO = isfile("/System/Library/Fonts/SFNSMono.ttf") ? ".SF NS Mono" : "Menlo"
 
+kit_has(sym::Symbol) = has_ladder() && isdefined(ladder(), sym)
+
 palette() = has_ladder() ? ladder().colours : FALLBACK_PALETTE
 dark_theme() = has_ladder() ? Bool(ladder().dark_page()) : false
 surface_back() = has_ladder() ? ladder().takeoff_back() : FALLBACK_PALETTE.bg
@@ -61,14 +63,22 @@ rasterize_svg(path::AbstractString, side::Integer) = begin
   try ladder().picture(String(path), Int(side)) catch; nothing end
 end
 
+parse_svg(svg::AbstractString) = begin
+  (kit_has(:parse_svg) && !isempty(svg)) || return nothing
+  try ladder().parse_svg(String(svg)) catch; nothing end
+end
+
+draw_svg(ctx, parsed, x, y, w, h; alpha::Real=1.0) = begin
+  (kit_has(:draw_svg) && parsed !== nothing) || return false
+  ladder().draw_svg(ctx, parsed, x, y, w, h; alpha=alpha)
+  true
+end
+
 forget_svg!(key::AbstractString) = begin
   isempty(key) && return nothing
-  if has_ladder()
-    L = ladder()
-    if isdefined(L, :forget_picture)
-      try L.forget_picture(String(key)) catch end
-      return nothing
-    end
+  if kit_has(:forget_picture)
+    try ladder().forget_picture(String(key)) catch end
+    return nothing
   end
   try forget_image!(String(key)) catch end
   nothing
@@ -93,111 +103,103 @@ notify_untoast!(key; in_window=nothing) = begin
   nothing
 end
 
-"""
-Ladder's own field of Julia code, holding `text`, or nothing when ArchLang runs
-without Ladder. Its code has the colours of code, and the keys that move and
-change its text work as they do on a page. ⌘Return runs its code in the module
-`workspace`, and shows what it comes to after it.
-"""
 code_input(text::AbstractString; workspace=nothing) =
-  (has_ladder() && isdefined(ladder(), :code_field)) ? ladder().code_field(String(text); workspace=workspace) : nothing
-"The code in the field `box` that `code_input` made"
+  kit_has(:code_field) ? ladder().code_field(String(text); workspace=workspace) : nothing
 input_code(box) = ladder().field_code(box)
-"Put `text` in the field `box` that `code_input` made"
 set_input_code!(box, text::AbstractString) = (ladder().set_field_code!(box, String(text)); box)
 
-"""
-Ladder's own sheet, with a row for each of `rows`, each a name and its code,
-or nothing when ArchLang runs without Ladder. Its rows show what their code
-comes to, and its keys work as they do in a sheet on a page.
-"""
-sheet_input(rows) = (has_ladder() && isdefined(ladder(), :sheet_field)) ? ladder().sheet_field(rows) : nothing
-"The rows of the sheet `s` that `sheet_input` made, each a name and its code"
+sheet_input(rows) = kit_has(:sheet_field) ? ladder().sheet_field(rows) : nothing
 input_rows(s) = ladder().field_rows(s)
-"Show the rows `rows` in the sheet `s` that `sheet_input` made"
 set_input_rows!(s, rows) = (ladder().set_field_rows!(s, rows); s)
-"The row of the sheet `s` that the caret is in while it has the keyboard, counted from 1, or else 0"
 input_row(s) = ladder().field_row(s)
-"How wide the sheet `s` that `sheet_input` made must be, in px, to show each of its rows whole"
 input_wide(s) = ladder().field_wide(s)
 
-"""
-What each name of the page of the editor `e` comes to, by the name Julia
-knows it by, and the names whose values use one of `besides`. Nothing when
-ArchLang runs without Ladder. See Ladder's `page_values`.
-"""
 values_of_page(e; besides=()) =
-  (has_ladder() && isdefined(ladder(), :page_values)) ? ladder().page_values(e; besides=besides) : nothing
+  kit_has(:page_values) ? ladder().page_values(e; besides=besides) : nothing
 
-"Open a macOS `NSSavePanel` with `default_name`; returns `nothing` in headless runs or on cancel."
-choose_save_path(w, default_name::AbstractString; dir::AbstractString="") = begin
-  (Sys.isapple() && w !== nothing && hasproperty(w, :glfw) && !isempty(w.glfw)) || return nothing
-  path = try
-    with_pool() do
-      panel = msg(cls("NSSavePanel"), "savePanel")
-      isempty(default_name) || msg(panel, "setNameFieldStringValue:", nsstring(String(default_name)))
-      if !isempty(dir) && isdir(dir)
-        msg(panel, "setDirectoryURL:", msg(cls("NSURL"), "fileURLWithPath:", nsstring(abspath(String(dir)))))
-      end
-      ccall((:objc_msgSend, libobjc), Int, (Ptr{Cvoid}, Ptr{Cvoid}), panel, sel("runModal")) == 1 || return nothing
-      jstring(msg(msg(panel, "URL"), "path"))
-    end
-  catch
-    nothing
-  end
-  if hasproperty(w, :keys) && (Keys.mouse_left in w.keys)
-    w.keys ⊻= Keys.mouse_left
-  end
-  path
-end
+choose_save_path(w, default_name::AbstractString; dir::AbstractString="") =
+  kit_has(:choose_save_path) ? ladder().choose_save_path(w, default_name; dir=dir) : nothing
 
-save_host_page!(node) = begin
-  has_ladder() || return false
-  host = host_editor(node)
-  host === nothing && return false
-  L = ladder()
-  isdefined(L, :save_page!) || return false
-  L.save_page!(host)
-  true
-end
+save_host_page!(node) =
+  kit_has(:save_host_page!) ? ladder().save_host_page!(ladder(), node) : false
 
-toggle_fullscreen!(v, on::Bool) = begin
-  if has_ladder()
-    L = ladder()
-    if host_editor(v) !== nothing
-      return L.full!(v, on)
-    end
-  end
-  v.full = on
-  nothing
-end
+toggle_fullscreen!(v, on::Bool) =
+  kit_has(:toggle_fullscreen!) ? ladder().toggle_fullscreen!(ladder(), v, on) : (v.full = on; nothing)
 
-"Encode a rasterized SVG key from `picture()` to PNG bytes at `out_path` via Skia."
 export_png_fallback(svg_path::AbstractString, out_path::AbstractString; side::Integer=2400) = begin
-  key = rasterize_svg(svg_path, side)
-  key === nothing && error("PNG export requires @resvg/resvg-js or macOS SVG rasterization")
-  try
-    src = image_source(key)
-    (src === nothing || src.raw == C_NULL) && error("Could not rasterize SVG for PNG export")
-    data = Skia.sk_encode_png(C_NULL, src.raw, Int32(6))
-    data == C_NULL && error("Skia failed to encode PNG")
-    try
-      len = Skia.sk_data_get_size(data)
-      ptr = Ptr{UInt8}(Skia.sk_data_get_data(data))
-      bytes = copy(unsafe_wrap(Array, ptr, Int(len)))
-      mkpath(dirname(abspath(out_path)))
-      write(out_path, bytes)
-    finally
-      Skia.sk_data_unref(data)
-    end
-  finally
-    forget_svg!(key)
+  kit_has(:export_svg_png) || error("PNG export requires @resvg/resvg-js or macOS SVG rasterization")
+  ladder().export_svg_png(svg_path, out_path; side=side, rasterize=rasterize_svg, forget=forget_svg!)
+end
+
+touch_lru!(list::Vector{T}, item::T, max_size::Int, on_evict=nothing) where T = begin
+  kit_has(:touch_lru!) && return ladder().touch_lru!(list, item, max_size, on_evict)
+  idx = findfirst(==(item), list)
+  idx !== nothing && deleteat!(list, idx)
+  push!(list, item)
+  while length(list) > max_size
+    old = popfirst!(list)
+    on_evict === nothing || on_evict(old)
   end
-  out_path
+  item
+end
+
+sk_paint(colour, wide::Real=0.0) = begin
+  kit_has(:sk_paint) && return ladder().sk_paint(colour, wide)
+  p = Skia.sk_paint_new()
+  Skia.sk_paint_set_antialias(p, true)
+  Skia.sk_paint_set_color(p, sk_color(colour))
+  Skia.sk_paint_set_style(p, wide > 0 ? Skia.SK_PAINT_STYLE_STROKE : Skia.SK_PAINT_STYLE_FILL)
+  if wide > 0
+    Skia.sk_paint_set_stroke_width(p, Float32(wide))
+    Skia.sk_paint_set_stroke_join(p, Skia.SK_STROKE_JOIN_ROUND)
+    Skia.sk_paint_set_stroke_cap(p, Skia.SK_STROKE_CAP_ROUND)
+  end
+  p
+end
+
+draw_round_rect(ctx, x, y, w, h, r; fill=nothing, stroke=nothing, wide=1.0, dashed=false) = begin
+  kit_has(:draw_round_rect) && return ladder().draw_round_rect(ctx, x, y, w, h, r; fill=fill, stroke=stroke, wide=wide, dashed=dashed)
+  path = Skia.sk_path_new()
+  rect = Ref(Skia.sk_rect_t(Float32(x), Float32(y), Float32(x + w), Float32(y + h)))
+  Skia.sk_path_add_rounded_rect(path, rect, Float32(r), Float32(r), Skia.SK_PATH_DIRECTION_CW)
+  if fill !== nothing
+    p = sk_paint(fill); Skia.sk_canvas_draw_path(ctx, path, p); Skia.sk_paint_delete(p)
+  end
+  if stroke !== nothing
+    p = sk_paint(stroke, wide)
+    if dashed
+      eff = Skia.sk_path_effect_create_dash(Float32[6, 4], Cint(2), 0f0)
+      Skia.sk_paint_set_path_effect(p, eff); Skia.sk_path_effect_unref(eff)
+    end
+    Skia.sk_canvas_draw_path(ctx, path, p); Skia.sk_paint_delete(p)
+  end
+  Skia.sk_path_delete(path)
+end
+
+draw_pill_badge(ctx, text::AbstractString, ax::Real, ay::Real, bounds::NTuple{4,Float64};
+                bg=RGBA(0.11, 0.12, 0.14, 0.90), fg=colorant"white", font_size::Real=11.0, radius::Real=5.0) = begin
+  kit_has(:draw_pill_badge) && return ladder().draw_pill_badge(ctx, text, ax, ay, bounds; bg=bg, fg=fg, font_family=sans_font(), font_size=font_size, radius=radius)
+  isempty(text) && return nothing
+  sf = skia_font(sans_font(), px(font_size), "Semibold")
+  tw = Float64(measure_text(sf, String(text))[1])
+  pw, ph = tw + 14.0, 21.0
+  bx = clamp(Float64(ax) + 12.0, bounds[1] + 8.0, max(bounds[1] + 8.0, bounds[1] + bounds[3] - pw - 8.0))
+  by = clamp(Float64(ay) - ph - 8.0, bounds[2] + 8.0, max(bounds[2] + 8.0, bounds[2] + bounds[4] - ph - 8.0))
+  draw_round_rect(ctx, bx, by, pw, ph, radius; fill=bg)
+  paint = sk_paint(fg)
+  blob = Skia.sk_textblob_make_from_string(String(text), sf.raw, Skia.SK_TEXT_ENCODING_UTF8)
+  if blob != C_NULL
+    Skia.sk_canvas_draw_text_blob(ctx, blob, Float32(bx + 7.0), Float32(by + 14.5), paint)
+    Skia.sk_textblob_unref(blob)
+  end
+  Skia.sk_paint_delete(paint)
 end
 
 export LADDER, set_ladder!, has_ladder, ladder, FALLBACK_PALETTE,
        palette, dark_theme, surface_back, sans_font, mono_font, ui_label,
-       host_editor, rasterize_svg, forget_svg!, notify_news!, notify_toast!, notify_untoast!, choose_save_path,
-       save_host_page!, toggle_fullscreen!, export_png_fallback, code_input, input_code, set_input_code!,
-       sheet_input, input_rows, set_input_rows!, input_row, input_wide, values_of_page
+       host_editor, rasterize_svg, forget_svg!, parse_svg, draw_svg,
+       notify_news!, notify_toast!, notify_untoast!, choose_save_path,
+       save_host_page!, toggle_fullscreen!, export_png_fallback,
+       code_input, input_code, set_input_code!,
+       sheet_input, input_rows, set_input_rows!, input_row, input_wide, values_of_page,
+       touch_lru!, sk_paint, draw_round_rect, draw_pill_badge

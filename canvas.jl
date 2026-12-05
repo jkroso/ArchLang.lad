@@ -7,7 +7,7 @@
 @use Colors: @colorant_str, RGBA
 @use "./model" RoomInfo WallInfo OpeningInfo FurnitureInfo PlanResult
 @use "./source_edit" can_resize_room rewrite_room_dimension snap_mm format_dim
-@use "./host" palette surface_back sans_font rasterize_svg forget_svg!
+@use "./host" palette surface_back sans_font rasterize_svg forget_svg! touch_lru! sk_paint draw_round_rect draw_pill_badge
 
 svg_cache_dir() = joinpath(tempdir(), "archlang_ladder_svg")
 const SVG_BUCKETS = (1000, 1600, 2400, 3200)
@@ -94,17 +94,6 @@ bucket_side(req_px::Real) = begin
     r <= b && return b
   end
   SVG_BUCKETS[end]
-end
-
-touch_lru!(list::Vector{String}, item::String, max_size::Int, on_evict) = begin
-  idx = findfirst(==(item), list)
-  idx !== nothing && deleteat!(list, idx)
-  push!(list, item)
-  while length(list) > max_size
-    old = popfirst!(list)
-    on_evict(old)
-  end
-  item
 end
 
 ensure_svg_file!(c::ArchCanvas, res::PlanResult) = begin
@@ -549,42 +538,6 @@ end
 
 # --- Skia drawing helpers ----------------------------------------------------------------
 
-sk_paint(colour, wide::Real=0.0) = begin
-  p = Skia.sk_paint_new()
-  Skia.sk_paint_set_antialias(p, true)
-  Skia.sk_paint_set_color(p, sk_color(colour))
-  Skia.sk_paint_set_style(p, wide > 0 ? Skia.SK_PAINT_STYLE_STROKE : Skia.SK_PAINT_STYLE_FILL)
-  if wide > 0
-    Skia.sk_paint_set_stroke_width(p, Float32(wide))
-    Skia.sk_paint_set_stroke_join(p, Skia.SK_STROKE_JOIN_ROUND)
-    Skia.sk_paint_set_stroke_cap(p, Skia.SK_STROKE_CAP_ROUND)
-  end
-  p
-end
-
-draw_round_rect(ctx, x, y, w, h, r; fill=nothing, stroke=nothing, wide=1.0, dashed=false) = begin
-  path = Skia.sk_path_new()
-  rect = Ref(Skia.sk_rect_t(Float32(x), Float32(y), Float32(x + w), Float32(y + h)))
-  Skia.sk_path_add_rounded_rect(path, rect, Float32(r), Float32(r), Skia.SK_PATH_DIRECTION_CW)
-  if fill !== nothing
-    p = sk_paint(fill)
-    Skia.sk_canvas_draw_path(ctx, path, p)
-    Skia.sk_paint_delete(p)
-  end
-  if stroke !== nothing
-    p = sk_paint(stroke, wide)
-    if dashed
-      dashes = Float32[6, 4]
-      eff = Skia.sk_path_effect_create_dash(dashes, Cint(2), 0f0)
-      Skia.sk_paint_set_path_effect(p, eff)
-      Skia.sk_path_effect_unref(eff)
-    end
-    Skia.sk_canvas_draw_path(ctx, path, p)
-    Skia.sk_paint_delete(p)
-  end
-  Skia.sk_path_delete(path)
-end
-
 draw_circle(ctx, x, y, r; fill=nothing, stroke=nothing, wide=1.5) = begin
   if fill !== nothing
     p = sk_paint(fill)
@@ -610,25 +563,6 @@ draw_polyline(ctx, pts::Vector{NTuple{2,Float64}}, colour, wide; closed::Bool=fa
   Skia.sk_canvas_draw_path(ctx, path, p)
   Skia.sk_paint_delete(p)
   Skia.sk_path_delete(path)
-end
-
-draw_pill_badge(ctx, text::AbstractString, ax::Real, ay::Real, bounds::NTuple{4,Float64};
-                bg=RGBA(0.11, 0.12, 0.14, 0.90), fg=colorant"white", font_size::Real=11.0) = begin
-  isempty(text) && return
-  sf = skia_font(sans_font(), px(font_size), "Semibold")
-  tw = Float64(measure_text(sf, text)[1])
-  pw = tw + 14.0
-  ph = 22.0
-  bx = clamp(Float64(ax) + 12.0, bounds[1] + 6.0, max(bounds[1] + 6.0, bounds[1] + bounds[3] - pw - 6.0))
-  by = clamp(Float64(ay) - ph - 8.0, bounds[2] + 6.0, max(bounds[2] + 6.0, bounds[2] + bounds[4] - ph - 6.0))
-  draw_round_rect(ctx, bx, by, pw, ph, 5.0; fill=bg)
-  paint = sk_paint(fg)
-  blob = Skia.sk_textblob_make_from_string(text, sf.raw, Skia.SK_TEXT_ENCODING_UTF8)
-  if blob != C_NULL
-    Skia.sk_canvas_draw_text_blob(ctx, blob, Float32(bx + 7.0), Float32(by + 14.5), paint)
-    Skia.sk_textblob_unref(blob)
-  end
-  Skia.sk_paint_delete(paint)
 end
 
 draw_svg_image(ctx, img, src_w, src_h, dx, dy, dw, dh; alpha::UInt8=0xff) = begin

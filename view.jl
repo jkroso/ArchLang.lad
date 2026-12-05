@@ -5,7 +5,7 @@
 @use "./engine" => Engine
 @use "./source_edit" slugify_room starter_plan
 @use "./syntax" archlang_language
-@use "./host" LADDER set_ladder! has_ladder ladder palette surface_back ui_label host_editor rasterize_svg forget_svg! notify_news! notify_toast! values_of_page
+@use "./host" LADDER set_ladder! has_ladder ladder palette surface_back ui_label host_editor rasterize_svg forget_svg! notify_news! notify_toast! values_of_page touch_lru!
 @use "./canvas" svg_cache_dir format_dim_human
 @use "./params" plan_params page_given FromPage
 @use "./arch_view" ArchView active_result edited set_source! save_file! reload_file! export_plan! tick! show_checks! give!
@@ -420,17 +420,6 @@ arch_reload_file!(e, path::AbstractString) = begin
   nothing
 end
 
-touch_preview_lru!(list::Vector{String}, item::String, on_evict) = begin
-  idx = findfirst(==(item), list)
-  idx !== nothing && deleteat!(list, idx)
-  push!(list, item)
-  while length(list) > MAX_PREVIEW_CACHE
-    old = popfirst!(list)
-    on_evict(old)
-  end
-  item
-end
-
 preview_svg_key(res::PlanResult) = begin
   isempty(res.svg) && return nothing
   h = isempty(res.source_hash) ? bytes2hex(sha256(res.svg)) : res.source_hash
@@ -443,10 +432,10 @@ preview_svg_key(res::PlanResult) = begin
     write(tmp, res.svg)
     mv(tmp, path; force=true)
   end
-  touch_preview_lru!(PREVIEW_SVG_FILES, path, old -> rm(old; force=true))
+  touch_lru!(PREVIEW_SVG_FILES, path, MAX_PREVIEW_CACHE, old -> rm(old; force=true))
   key = rasterize_svg(path, 840)
   key === nothing && return nothing
-  touch_preview_lru!(PREVIEW_SVG_KEYS, String(key), forget_svg!)
+  touch_lru!(PREVIEW_SVG_KEYS, String(key), MAX_PREVIEW_CACHE, forget_svg!)
   key
 end
 

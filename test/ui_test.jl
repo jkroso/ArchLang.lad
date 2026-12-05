@@ -1,6 +1,7 @@
 @use Test: @testset, @test, @test_throws
 @use "github.com/jkroso/MiniFB.jl" Window Keys KeyPress KeyRelease onkey
 @use "github.com/jkroso/UI.jl" Box width height describe px STLViewer show! rect frame cursor save_scene handled focus onblur
+@use "../../Ladder/ext_kit" => ExtKit
 @use "../model" RoomInfo WallInfo OpeningInfo FurnitureInfo Box3D GlbData PlanResult LintIssue
 @use "../engine" => E
 @use "../source_edit" starter_plan
@@ -43,6 +44,7 @@ module MockExportLadder
   editor(_) = nothing
   picture(path, side) = pic_key[] === nothing ? nothing : "$(pic_key[]):$(basename(path)):$(side)"
   forget_picture(k) = (push!(forgotten_keys, String(k)); nothing)
+  export_svg_png(svg_path, out_path; kwargs...) = parentmodule(@__MODULE__).ExtKit.export_svg_png(svg_path, out_path; kwargs...)
   command_kind(c::Symbol) = c in (:save, :close, :open, :settings) ? :window : :edit
   news!(k, t, w=""; in_window=nothing) = push!(news_calls, (Threads.threadid(), k, t, w))
   toast!(k, t, w=""; kind=:error, in_window=nothing) = push!(toast_calls, (Threads.threadid(), k, t, w, kind))
