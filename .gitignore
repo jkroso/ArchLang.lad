@@ -3,3 +3,4 @@ worker/node_modules/
 *.tmp
 *.log
 *.epw
+.ladder/
