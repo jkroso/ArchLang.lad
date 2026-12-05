@@ -105,7 +105,7 @@ try
       e = K.build_editor(path)
       @test e.buf.view == :file
       doc = K.node!(K.Document, e, :document)
-      @test K.levels(doc)[4] == "the floor plan for the file"
+      @test K.levels(doc)[end] == "the floor plan for the file"
       @test K.page_covers(e, o) == true
 
       v = K.page_view(e, o)
