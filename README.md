@@ -77,6 +77,8 @@ Passes = house.heating <= house.reference.heating && house.cooling <= house.refe
 ```
 ````
 
+`examples/year.md` is the example house with these sheets. It needs a weather file that you download.
+
 - `Weather file` is the path of a weather file in EnergyPlus's EPW format, from the page's folder.
 - `Climate zone` is the code's climate zone. With climate zone 7, the plan also has `reference.heating` and `reference.cooling`.
 - EnergyPlus runs in the background when the plan or one of these values changes. The plan keeps its last loads until the new ones arrive.
