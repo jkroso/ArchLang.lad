@@ -5,10 +5,12 @@
 @use "./engine" => Engine
 @use "./source_edit" slugify_room starter_plan
 @use "./syntax" archlang_language
-@use "./host" LADDER set_ladder! has_ladder ladder palette surface_back ui_label host_editor rasterize_svg forget_svg! notify_news! notify_toast! values_of_page touch_lru!
+@use "./host" LADDER set_ladder! has_ladder ladder palette surface_back ui_label host_editor rasterize_svg forget_svg! notify_news! notify_toast! notify_untoast! values_of_page touch_lru!
 @use "./canvas" svg_cache_dir format_dim_human
 @use "./params" plan_params page_given FromPage
-@use "./arch_view" ArchView active_result edited set_source! save_file! reload_file! export_plan! tick! show_checks! give!
+@use "./arch_view" ArchView active_result edited set_source! save_file! reload_file! export_plan! tick! show_checks! give! compiled source_hash_hex
+@use "./energyplus" Fabric
+@use "./loads" => Yearly
 @use "./agent" => Agent
 
 const ArchFile = Union{FS.File{:arch}, FS.File{:ARCH}}
@@ -85,21 +87,30 @@ plan_var_name(res::PlanResult) = begin
   s == "room" && !occursin(r"room"i, t) ? "plan" : s
 end
 
-"Build a single structured Ladder sheet/inline-sum `(name, expr)` NamedTuple binding from a compiled `PlanResult`."
-plan_block_names(res::Union{Nothing,PlanResult}) = begin
+"""
+Build a single structured Ladder sheet/inline-sum `(name, expr)` NamedTuple binding from a compiled `PlanResult`.
+With the loads of the plan's year, the plan and each room also have `heating` and `cooling`, in MJ for the year,
+and the plan has `heated_area`, and `reference` when the year has a reference house: see `take_year!`.
+"""
+plan_block_names(res::Union{Nothing,PlanResult}, year::Union{Nothing,Yearly.Loads}=nothing) = begin
   (res === nothing || !res.ok) && return Tuple{String,String}[]
+  loads = year !== nothing && isempty(year.error) && length(year.heating) == length(res.rooms) ? year : nothing
+  mj(x) = format_metric(x; digits=0) * "MJ"
   used = Dict{String,Int}()
   room_entries = String[]
-  for r in res.rooms
+  for (k, r) in enumerate(res.rooms)
     base = slugify_room(isempty(r.label) ? r.id : r.label)
     cnt = get(used, base, 0) + 1
     used[base] = cnt
     slug = cnt == 1 ? base : "$(base)_$(cnt)"
-    entry = "$(slug) = (area = $(format_metric(r.area_m2))m^2, net_area = $(format_metric(r.net_area_m2))m^2, width = $(format_metric(r.w / 1000.0; digits=3))m, depth = $(format_metric(r.h / 1000.0; digits=3))m, doors = $(r.doors), windows = $(r.windows))"
+    entry = "$(slug) = (area = $(format_metric(r.area_m2))m^2, net_area = $(format_metric(r.net_area_m2))m^2, width = $(format_metric(r.w / 1000.0; digits=3))m, depth = $(format_metric(r.h / 1000.0; digits=3))m, doors = $(r.doors), windows = $(r.windows)" *
+            (loads === nothing ? "" : ", heating = $(mj(loads.heating[k])), cooling = $(mj(loads.cooling[k]))") * ")"
     push!(room_entries, entry)
   end
   rooms_expr = isempty(room_entries) ? "NamedTuple()" : "(" * join(room_entries, ", ") * ",)"
-  expr = "(area = $(format_metric(res.total_area_m2))m^2, net_area = $(format_metric(res.net_area_m2))m^2, doors = $(res.door_count), windows = $(res.window_count), rooms = $(rooms_expr))"
+  expr = "(area = $(format_metric(res.total_area_m2))m^2, net_area = $(format_metric(res.net_area_m2))m^2, doors = $(res.door_count), windows = $(res.window_count), rooms = $(rooms_expr)" *
+         (loads === nothing ? "" : ", heating = $(mj(sum(loads.heating))), cooling = $(mj(sum(loads.cooling))), heated_area = $(format_metric(loads.heated))m^2" *
+            (isnan(loads.reference_heating) ? "" : ", reference = (heating = $(mj(loads.reference_heating)), cooling = $(mj(loads.reference_cooling)))")) * ")"
   Tuple{String,String}[(plan_var_name(res), expr)]
 end
 
@@ -198,6 +209,7 @@ arch_block_tick!(v::ArchView) = begin
   e = host_editor(v)
   e === nothing || take_page!(v, e)
   tick!(v, e)
+  e === nothing || try take_year!(v, e) catch err; @warn "ArchLang: the plan's year failed" exception=(err, catch_backtrace()) maxlog=3 end
   if v.result_version != prev_ver && has_ladder()
     L = ladder()
     if isdefined(L, :table_reads)
@@ -228,6 +240,64 @@ take_page!(v::ArchView, e) = begin
   page === nothing && return v
   given, notes = page_given(params, page...)
   give!(v, given, notes)
+end
+
+"How long a plan must stay the same before its year starts, in seconds: a year takes several"
+const YEAR_SETTLE_SEC = 0.8
+"The loads of the last year of each plan block, by the block's own text, for a page that is read with no view of the block"
+const YEARS = Dict{String,Yearly.Loads}()
+
+"The loads of the year that the block `v` last got, or nothing"
+year_of(v::ArchView) = (y = get(v.parts, :year, nothing); y === nothing ? nothing : y[2])
+
+"""
+Get the year's heating and cooling of the plan of the block `v`, for the sums of its page,
+the page of the editor `e`. The page says where the house is, with two values. `Weather file`
+is the path of a weather file in EnergyPlus's EPW format, from the page's folder. `Climate zone`
+is the building code's climate zone. With no weather file, the plan has no year. The year runs
+in the background, and the plan keeps the loads that it had until the new ones are there.
+"""
+take_year!(v::ArchView, e) = begin
+  res = active_result(v)
+  (res === nothing || !res.ok) && return v
+  page = values_of_page(e; besides=(plan_var_name(res),))
+  page === nothing && return v
+  file = get(page[1], "weather_file", nothing)
+  if !(file isa AbstractString) || isempty(strip(file))
+    haskey(v.parts, :year) && (delete!(v.parts, :year); delete!(YEARS, v.source); v.result_version += UInt(1))
+    delete!(v.parts, :year_wanted)
+    notify_untoast!((:archlang_year, objectid(v)))
+    return v
+  end
+  text = compiled(v)[1]
+  res.source_hash == source_hash_hex(text) || return v # the plan is still on its way through the compiler
+  zone = get(page[1], "climate_zone", 0)
+  zone = zone isa Real && isfinite(zone) && 1 <= zone <= 8 ? round(Int, zone) : 0
+  weather = expanduser(String(strip(file)))
+  isabspath(weather) || (weather = normpath(joinpath(dirname(e.buf.path), weather)))
+  fabric = Fabric(text)
+  key = Yearly.key(text, weather, zone, fabric)
+  had = get(v.parts, :year, nothing)
+  had !== nothing && had[1] == key && return v
+  got = isfile(weather) ? Yearly.known(key) : Yearly.Loads(error="There is no weather file at $weather")
+  if got !== nothing
+    v.parts[:year] = (key, got)
+    delete!(v.parts, :year_wanted)
+    if isempty(got.error)
+      length(YEARS) > 64 && empty!(YEARS)
+      YEARS[v.source] = got
+      notify_untoast!((:archlang_year, objectid(v)))
+    else
+      notify_toast!((:archlang_year, objectid(v)), "The year's heating and cooling did not run", got.error)
+    end
+    v.result_version += UInt(1)
+    return v
+  end
+  wanted = get(v.parts, :year_wanted, nothing)
+  (wanted !== nothing && wanted[1] == key) || (wanted = v.parts[:year_wanted] = (key, time()))
+  time() - wanted[2] >= YEAR_SETTLE_SEC && Yearly.start!(key, res, weather, zone, fabric)
+  window_of(e) !== nothing && redraw_in!(e, 0.3)
+  v
 end
 
 arch_before_save!(v::ArchView) = begin
@@ -273,7 +343,7 @@ end
 
 arch_block_names_lines(lines) = begin
   src = join(lines, "\n")
-  plan_block_names(cached_plan_for_source(src))
+  plan_block_names(cached_plan_for_source(src), get(YEARS, src, nothing))
 end
 
 arch_block_names(e, lines, n::Int) = begin
@@ -282,15 +352,15 @@ arch_block_names(e, lines, n::Int) = begin
   for v in vs
     if v.source == src
       res = active_result(v)
-      res !== nothing && res.ok && return plan_block_names(res)
+      res !== nothing && res.ok && return plan_block_names(res, year_of(v))
     end
   end
   cached = cached_plan_for_source(src)
-  cached !== nothing && cached.ok && return plan_block_names(cached)
+  cached !== nothing && cached.ok && return plan_block_names(cached, get(YEARS, src, nothing))
   for v in vs
     (length(vs) == 1 || v.lines == lines) || continue
     res = active_result(v)
-    res !== nothing && res.ok && return plan_block_names(res)
+    res !== nothing && res.ok && return plan_block_names(res, year_of(v))
   end
   Tuple{String,String}[]
 end
@@ -909,4 +979,4 @@ end
 export ArchFile, ArchExportFormat, ARCH_EXPORT_FORMATS,
        plan_block_names, room_schedule_rows, active_arch_view, has_active_arch, arch_block_lang,
        export_arch!, lint_arch!, finish_arch!, new_floor_plan!, install_archlang_compiler!,
-       archlang_tick!, clear_preview_jobs!, get_preview_job, register!
+       archlang_tick!, clear_preview_jobs!, get_preview_job, register!, take_year!, year_of

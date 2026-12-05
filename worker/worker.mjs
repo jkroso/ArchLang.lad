@@ -303,6 +303,12 @@ function computeBounds(rooms, walls, desc, viewBox) {
   return viewBox;
 }
 
+// Degrees clockwise from page-up to where the plan's north arrow points (`north up` = 0).
+function northDegrees(north) {
+  if (typeof north === "number" && Number.isFinite(north)) return north;
+  return { up: 0, right: 90, down: 180, left: 270 }[String(north || "up")] ?? 0;
+}
+
 async function handleCompile(req) {
   const A = await loadArchLang();
   const source = typeof req.source === "string" ? req.source : "";
@@ -394,6 +400,7 @@ async function handleCompile(req) {
     return {
       id: String(r.id || ""),
       label: String(r.label || r.id || ""),
+      uses: Array.isArray(r.uses) ? r.uses.map(String) : [],
       x: Number(bbox.x) || 0,
       y: Number(bbox.y) || 0,
       w: Number(bbox.w) || 0,
@@ -611,7 +618,11 @@ async function handleCompile(req) {
   }
 
   const totals = desc?.totals || {};
+  const roofEl = irElements.find((el) => el && el.kind === "roof" && Array.isArray(el.ring));
   return {
+    north: northDegrees(resolved?.ir?.north),
+    hemisphere: String(resolved?.ir?.site?.hemisphere || ""),
+    roof: roofEl ? roofEl.ring.map((p) => [Number(p.x) || 0, Number(p.y) || 0]) : [],
     ok_compile: okCompile,
     title,
     svg,

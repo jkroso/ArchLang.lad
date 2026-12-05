@@ -1,6 +1,7 @@
 @use Test: @testset, @test, @test_throws
 @use "../model" PlanResult FurnitureInfo Box3D GlbData parse_plan_result parse_glb_data
 @use "../engine" => E
+@use "../thermal" => T
 @use "github.com/jkroso/UI.jl/Interface/Semantic/GLTF" => GLTF
 
 const VALID_PLAN = """
@@ -233,6 +234,39 @@ plan "Rich Studio" {
     @test desk.rotate == 0.0 && desk.anchor == "top-right"
     @test !desk.flush && !desk.mirror
     @test String(bytes[desk.size_span_start+1:desk.size_span_end]) == "1200x600"
+  end
+
+  @testset "north, hemisphere and the eaves line, as the thermal model reads them" begin
+    plain = E.compile_sync(VALID_PLAN)
+    @test plain.north == 0 && plain.hemisphere == "" && isempty(plain.roof)
+    res = E.compile_sync("""
+    plan "Sunny" {
+      north right
+      site { street south hemisphere south }
+      room id=living at (0, 0) size 4000x3000 label "Living" uses living
+      room id=bed right-of living size 3000x3000 label "Bed" uses bedroom
+      walls from rooms exterior 200 partition 100
+      roof overhang 500
+      door on bed.bottom at center width 900
+      door between living and bed at center width 800
+      window on living.top at center width 1500
+    }
+    """)
+    @test res.ok
+    @test res.north == 90 && res.hemisphere == "south"
+    @test extrema(first.(res.roof)) == (-600, 7600) && extrema(last.(res.roof)) == (-600, 3600)
+    house = T.House(res)
+    @test [z.label for z in house.zones] == ["Living", "Bed"]
+    # a room with no `uses` gets its use from its label
+    @test [r.uses for r in res.rooms] == [["living"], ["bedroom"]] && [r.uses for r in plain.rooms] == [["living"], ["bath"]]
+    glass = only(house.glazing)
+    @test glass.bearing == 270 # the top of the page faces west when north is to the right
+    @test glass.eave ≈ 0.6 && glass.area ≈ 1.5 * 1.2
+    @test house.zones[2].doors ≈ 1.2 * 0.9 * 2.1
+    # the plan gives no height, so the rooms get the model's own 2.4m
+    @test house.links[1, 2] ≈ 1.8 * 3 * 2.4 + 0.2 * 0.8 * 2.1
+    @test T.House(res; height=3).zones[1].volume ≈ 36
+    @test isempty(house.notes)
   end
 
   @testset "UTF-8 byte offsets with non-ASCII labels" begin

@@ -20,6 +20,8 @@ absent), so `String(codeunits(source)[start+1:end])` extracts the exact slice.
   doors::Int = 0
   windows::Int = 0
   adjacent::Vector{String} = String[]
+  # What the plan says the room is for, like "bedroom" or "bath". Empty when it doesn't say
+  uses::Vector{String} = String[]
   line::Int = 0
   span_start::Int = 0
   span_end::Int = 0
@@ -153,6 +155,12 @@ end
   door_count::Int = 0
   window_count::Int = 0
   source_hash::String = ""
+  # Degrees clockwise from page-up to where the plan's north arrow points (`north up` = 0)
+  north::Float64 = 0.0
+  # "north" or "south" when the plan's `site` says, else empty
+  hemisphere::String = ""
+  # The eaves line in plan millimetres, empty when the plan draws no roof
+  roof::Vector{NTuple{2,Float64}} = NTuple{2,Float64}[]
 end
 
 as_float(v, default=0.0) = v isa Real && !(v isa Bool) && isfinite(Float64(v)) ? Float64(v) : default
@@ -187,6 +195,7 @@ parse_room(d::AbstractDict) = RoomInfo(
   doors = as_int(get(d, "doors", 0)),
   windows = as_int(get(d, "windows", 0)),
   adjacent = String[as_str(x) for x in as_vec(get(d, "adjacent", nothing))],
+  uses = String[as_str(x) for x in as_vec(get(d, "uses", nothing))],
   line = as_int(get(d, "line", 0)),
   span_start = as_int(get(d, "span_start", 0)),
   span_end = as_int(get(d, "span_end", 0)),
@@ -310,6 +319,9 @@ parse_plan_result(d::AbstractDict) = PlanResult(
   door_count = as_int(get(d, "door_count", 0)),
   window_count = as_int(get(d, "window_count", 0)),
   source_hash = as_str(get(d, "source_hash", "")),
+  north = as_float(get(d, "north", 0.0)),
+  hemisphere = as_str(get(d, "hemisphere", "")),
+  roof = parse_points(get(d, "roof", Any[])),
 )
 
 export RoomInfo, WallInfo, OpeningInfo, FurnitureInfo, Box3D, GlbData,
