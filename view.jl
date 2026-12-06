@@ -298,7 +298,7 @@ take_year!(v::ArchView, e) = begin
   zone = zone isa Real && isfinite(zone) && 1 <= zone <= 8 ? round(Int, zone) : 0
   weather = named ? expanduser(String(strip(file))) : loaded
   isabspath(weather) || (weather = normpath(joinpath(dirname(e.buf.path), weather)))
-  fabric = Fabric(text)
+  fabric = Fabric(page[1]; base=Fabric(text), skip=page[2])
   key = Yearly.key(text, weather, zone, fabric)
   had = get(v.parts, :year, nothing)
   had !== nothing && had[1] == key && return v

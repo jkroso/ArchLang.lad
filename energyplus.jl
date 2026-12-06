@@ -14,9 +14,11 @@ The tables below are NCC 2022 Volume Two, H6V2, as the ABCB's site showed them o
 =#
 @use "github.com/jkroso/Prospects.jl" @def
 @use "github.com/jkroso/JSON.jl" json parse_json
+@use "github.com/jkroso/Units.jl" => Units
 @use "./model" PlanResult RoomInfo OpeningInfo
 @use "./thermal" eave glazed bearing
-@use "./params" plan_params
+@use "./params" plan_params FABRIC_UNITS in_unit
+@use "./lengths" archlang julia_code
 @use "./engine" compile_sync
 
 """
@@ -57,6 +59,40 @@ The defaults are an example of a brick veneer house on a slab. They are not the 
   opening_share::Float64 = 0.5
 end
 
+"Parse a numeric code string from a plan's `let`, allowing lengths (like `100mm`) for metre fields"
+fabric_code(name::Symbol, code::AbstractString) = begin
+  fieldtype(Fabric, name) == String && return String(strip(code, '"'))
+  v = tryparse(Float64, code)
+  v === nothing || return isfinite(v) ? v : nothing
+  if get(FABRIC_UNITS, name, nothing) === Units.m
+    ex = try Meta.parse(julia_code(code)) catch; return nothing end
+    parsed = archlang(ex)
+    return parsed === nothing || !isfinite(parsed.value) ? nothing : parsed.value / 1000
+  end
+  nothing
+end
+
+"""
+Convert a value `x` from a page sheet to what `Fabric`'s field `name` holds, or nothing when
+it has the wrong kind or unit. Plain numbers pass through as SI; a `Units.jl` quantity converts
+to the field's SI unit (`m²·K/W`, `W/(m²·K)`, `m`, or `1/hr`).
+"""
+fabric_value(name::Symbol, x) = begin
+  name in fieldnames(Fabric) || return nothing
+  fieldtype(Fabric, name) == String && return x isa AbstractString ? String(strip(x)) : nothing
+  x isa Bool && return nothing
+  unit = get(FABRIC_UNITS, name, nothing)
+  if x isa Units.ScalingUnit
+    unit === nothing && isfinite(Float64(x)) ? Float64(x) : nothing
+  elseif x isa Units.Unit
+    in_unit(x, unit)
+  elseif x isa Real && isfinite(x)
+    Float64(x)
+  else
+    nothing
+  end
+end
+
 """
 The fabric that a plan's own text sets. A plan sets a part of it with a parameter of the same
 name, like `let wall_r = 2.5` or `let cladding = "light"`. The page can then give that
@@ -67,10 +103,26 @@ Fabric(source::AbstractString; base::Fabric=Fabric()) = begin
   for p in plan_params(source)
     name, code = Symbol(p.name), strip(p.code)
     name in fieldnames(Fabric) || continue
-    value = fieldtype(Fabric, name) == String ? strip(code, '"') : tryparse(Float64, code)
+    value = fabric_code(name, code)
     value === nothing || (set[name] = value)
   end
-  Fabric(; (k => get(set, k, getfield(base, k)) for k in fieldnames(Fabric))...)
+  isempty(set) ? base : Fabric(; (k => get(set, k, getfield(base, k)) for k in fieldnames(Fabric))...)
+end
+
+"""
+The fabric with overrides from a page's sheet values `values` (keyed by Julia name, like
+`"wall_r"`), falling back to `base` and ignoring names in `skip`. Accepts plain SI numbers or
+`Units.jl` quantities with matching dimensions.
+"""
+Fabric(values::AbstractDict; base::Fabric=Fabric(), skip=()) = begin
+  set = Dict{Symbol,Any}()
+  for k in fieldnames(Fabric)
+    s = String(k)
+    (s in skip || !haskey(values, s)) && continue
+    v = fabric_value(k, values[s])
+    v === nothing || (set[k] = v)
+  end
+  isempty(set) ? base : Fabric(; (k => get(set, k, getfield(base, k)) for k in fieldnames(Fabric))...)
 end
 
 # H6V2a. The hours a room's heater and cooler may run: 1 is the hour that ends at 1am, 24 the hour that ends at midnight

@@ -82,6 +82,7 @@ Passes = house.heating <= house.reference.heating && house.cooling <= house.refe
 - `Weather file` is the path of a weather file in EnergyPlus's EPW format, from the page's folder.
 - With no `Weather file`, the weather is what the page's first `load` block with a weather file's web address gets: `from: https://…/Canberra.epw`.
 - `Climate zone` is the code's climate zone. With climate zone 7, the plan also has `reference.heating` and `reference.cooling`.
+- A sheet can also set any field of `Fabric` by name (`Wall r`, `Ceiling r`, `Window u`, `Window shgc`, `Slab`, `Air changes`, …), with units (`2.5m²*K/W`, `4.0W/m²/K`, `100mm`, `0.75/hr`) or plain SI numbers.
 - EnergyPlus runs in the background when the plan or one of these values changes. The plan keeps its last loads until the new ones arrive.
 
 ## Installation in Ladder

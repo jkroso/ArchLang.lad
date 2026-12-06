@@ -22,7 +22,9 @@ const PAGE = """
 ```sheet
 Weather file = "golden.epw"
 Climate zone = 7
-Wall r = 2.5
+Wall r = 2.5m²*K/W
+Ceiling r = 4.0m²*K/W
+Window u = 4.0W/m²/K
 ```
 
 ```archlang
@@ -96,20 +98,28 @@ if isfile(epw)
     @test page("reference_heating") ≈ round(y.reference_heating) * MJ
     @test page("each_m2") ≈ round(sum(y.heating)) * MJ / (y.heated * m^2)
     @test page("passes") == (round(sum(y.heating)) <= round(y.reference_heating) && round(sum(y.cooling)) <= round(y.reference_cooling))
-    # the page's wall_r, 2.5, is the one that ran, and its year is in a file for the next time
+    # the page's wall_r, 2.5m²*K/W, is the one that ran (with no parameter warning), and its year is in a file for the next time
+    @test !any(t -> t.key isa Tuple && t.key[1] == :archlang_page, K.TOASTS)
     first_key = v.parts[:year][1]
     @test isfile(joinpath(Yearly.folder(), first_key * ".json"))
     # less insulation on the page runs a new year, with more heating. The plan keeps the old loads until then
     before = sum(y.heating)
     i = findfirst(l -> startswith(l, "Wall r"), e.buf.lines)
-    K.edit!(e.buf, (i, 0), (i, length(e.buf.lines[i])), "Wall r = 0.5")
+    K.edit!(e.buf, (i, 0), (i, length(e.buf.lines[i])), "Wall r = 0.5m²*K/W")
     frames(2)
     @test year_of(v) === y
     @test wait!(() -> v.parts[:year][1] != first_key)
     @test sum(year_of(v).heating) > before
     @test wait!(() -> page("heating") ≈ round(sum(year_of(v).heating)) * MJ)
-    # the first value again is there at once, from this session
+    # the first value again (even as a plain number) is there at once, from this session
     K.edit!(e.buf, (i, 0), (i, length(e.buf.lines[i])), "Wall r = 2.5")
+    @test wait!(() -> v.parts[:year][1] == first_key; n=200)
+    # a fabric row with no `let` in the plan (Ceiling r) also overrides Fabric and runs a new year
+    c = findfirst(l -> startswith(l, "Ceiling r"), e.buf.lines)
+    K.edit!(e.buf, (c, 0), (c, length(e.buf.lines[c])), "Ceiling r = 0.5m²*K/W")
+    @test wait!(() -> v.parts[:year][1] != first_key)
+    @test sum(year_of(v).heating) > before
+    K.edit!(e.buf, (c, 0), (c, length(e.buf.lines[c])), "Ceiling r = 4.0m²*K/W")
     @test wait!(() -> v.parts[:year][1] == first_key; n=200)
     # a weather file that isn't there: a toast says so, and the plan has no loads
     j = findfirst(l -> startswith(l, "Weather file"), e.buf.lines)

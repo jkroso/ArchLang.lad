@@ -8,6 +8,7 @@ The weather is a file in EnergyPlus's EPW format. This one is a typical year at 
 
 ```load
 from: https://energyplus-weather.s3.amazonaws.com/southwest_pacific_wmo_region_5/AUS/AUS_ACT.Canberra.Airport.949260_RMY/AUS_ACT.Canberra.Airport.949260_RMY.epw
+collapsed: yes
 ```
 
 `Climate zone` is the building code's climate zone. Climate zone 7 also runs the code's reference house, which gives the plan `reference.heating` and `reference.cooling`.
@@ -21,27 +22,29 @@ Climate zone = 7
 Each row gives one of the house's insulation or glass values. Take a row out, and the house uses the example value.
 
 ```sheet
-Wall r =      2.5
-Ceiling r =   4.0
-Window u =    4.0
+Wall r =      2.5m²*K/W
+Ceiling r =   4.0m²*K/W
+Window u =    4.0W/m²/K
 Window shgc = 0.6
 ```
 
 ## The year
 
 ```sheet
-Heating =           house.heating
-Cooling =           house.cooling
+Heating =           house.heating in kWh
+Cooling =           house.cooling in kWh
 Heated floor =      house.heated_area
-Heating each m2 =   house.heating / house.heated_area
-Cooling each m2 =   house.cooling / house.heated_area
+Heating each m2 =   heating / house.heated_area
+Cooling each m2 =   cooling / house.heated_area
 Reference heating = house.reference.heating / house.heated_area
 Reference cooling = house.reference.cooling / house.heated_area
-Heating passes =    house.heating <= house.reference.heating
-Cooling passes =    house.cooling <= house.reference.cooling
 Living room =       house.rooms.living.heating
 ```
 
+```check
+house.heating <= house.reference.heating
+house.cooling <= house.reference.cooling
+```
 ## Plan
 
 ```archlang

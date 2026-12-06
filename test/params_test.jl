@@ -1,5 +1,6 @@
 # The parameters of a plan, and what the page gives them: see params.jl
 @use Test: @testset, @test
+@use "github.com/jkroso/Units.jl" => Units
 @use "../params" Param plan_params plan_text page_given given_source moved_back param_rows uses_of sheet_edit julia_name
 @use "../lengths" evaluate
 @use "../model" PlanResult RoomInfo LintIssue
@@ -51,6 +52,15 @@ offset(src, words) = first(findfirst(words, src)) - 1
     @test plan_text(value("2m^2")) === nothing
     @test plan_text("a \"b\"") === nothing && plan_text("{x}") === nothing
     @test julia_name("Living width") == "living_width" && julia_name("2nd room") == "_2nd_room"
+    # Thermal and rate quantities convert to SI for named fabric parameters, and wrong units are rejected
+    @test plan_text(2.5 * Units.m^2 * Units.K / Units.W, "wall_r") == "2.5"
+    @test plan_text(4.0 * Units.m^2 * Units.°C / Units.W, "ceiling_r") == "4"
+    @test plan_text(4.0 * Units.W / Units.m^2 / Units.K, "window_u") == "4"
+    @test plan_text(0.75 / Units.hr, "air_changes") == "0.75"
+    @test plan_text(100 * Units.mm, "slab") == "100mm"
+    @test plan_text(2.5 * Units.m, "wall_r") === nothing
+    @test plan_text(4.0 * Units.W / Units.m^2 / Units.K, "wall_r") === nothing
+    @test plan_text(2.5 * Units.m^2 * Units.K / Units.W, "depth") === nothing
   end
 
   @testset "what the page gives the parameters" begin
@@ -60,6 +70,11 @@ offset(src, words) = first(findfirst(words, src)) - 1
     @test [(n.name, n.why == "") for n in notes] == [("living_width", true), ("depth", false), ("names", false)]
     @test notes[1].shown == "6.5m"
     @test startswith(notes[2].why, "It isn't a length") && startswith(notes[3].why, "It uses the numbers of this plan")
+    # Named fabric parameters accept thermal units without warnings
+    fps = plan_params("plan \"P\" {\n  let wall_r = 1.5\n  let window_u = 3.0\n}\n")
+    fgiven, fnotes = page_given(fps, Dict{String,Any}("wall_r" => 2.5 * Units.m^2 * Units.K / Units.W, "window_u" => 4.0 * Units.W / Units.m^2 / Units.K))
+    @test fgiven == Dict("wall_r" => "2.5", "window_u" => "4")
+    @test all(n -> n.why == "", fnotes)
   end
 
   @testset "the compiler reads the page's values, and the places come back" begin

@@ -2,6 +2,7 @@
 #   julia -O0 --project=/Users/jake/Desktop/JuliaLang/Ladder test/energyplus_test.jl
 # The last set runs EnergyPlus itself, for about 10 seconds. It is skipped when EnergyPlus is not installed.
 @use Test: @testset, @test, @test_throws
+@use "github.com/jkroso/Units.jl" => Units
 @use "../model" PlanResult RoomInfo OpeningInfo
 @use "../reference" reference glazing verify overhang sector ceiling_r wall_r
 @use "../report" report commas
@@ -150,12 +151,29 @@ size_of(s) = hypot(facing(points(s))...)
       let wall_r = 1.5
       let cladding = "light"
       let window_shgc = 0.4
+      let slab = 150mm
       let eaves = 600mm
     }
     """)
-    @test (f.wall_r, f.cladding, f.window_shgc) == (1.5, "light", 0.4)
+    @test (f.wall_r, f.cladding, f.window_shgc, f.slab) == (1.5, "light", 0.4, 0.15)
     @test f.ceiling_r == Fabric().ceiling_r
     @test Fabric("plan \"P\" {\n}\n"; base=Fabric(ceiling_r=6.0)).ceiling_r == 6
+    # From a page's sheet values, with Units.jl quantities or plain numbers
+    vals = Dict{String,Any}(
+      "wall_r" => 3.0 * Units.m^2 * Units.K / Units.W,
+      "ceiling_r" => 5.5 * Units.m^2 * Units.°C / Units.W,
+      "window_u" => 2400 * Units.mW / Units.m^2 / Units.K,
+      "window_shgc" => 45 * Units.Percent,
+      "slab" => 120 * Units.mm,
+      "air_changes" => 0.5 / Units.hr,
+      "cladding" => "light",
+      "under_slab_r" => 2.0 * Units.m,  # wrong dimension: ignored
+      "roof_space" => 1.2 * Units.m,
+    )
+    p = Fabric(vals; base=f, skip=Set(["roof_space"]))
+    @test p.wall_r ≈ 3.0 && p.ceiling_r ≈ 5.5 && p.window_u ≈ 2.4 && p.window_shgc ≈ 0.45
+    @test p.slab ≈ 0.12 && p.air_changes ≈ 0.5 && p.cladding == "light"
+    @test p.under_slab_r == f.under_slab_r && p.roof_space == f.roof_space
   end
 
   @testset "the reference house of climate zone 7" begin

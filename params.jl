@@ -135,6 +135,30 @@ end
 
 # --- the page's values --------------------------------------------------------------------
 
+const R_VALUE = Units.m^2 * Units.K / Units.W
+const U_VALUE = Units.W / (Units.m^2 * Units.K)
+const PER_HOUR = Units.hr^-1
+
+"The SI unit that a named thermal parameter expects, when a page gives it a quantity with units"
+const FABRIC_UNITS = Dict{Symbol,Any}(
+  :wall_r => R_VALUE,
+  :ceiling_r => R_VALUE,
+  :under_slab_r => R_VALUE,
+  :slab_edge_r => R_VALUE,
+  :window_u => U_VALUE,
+  :slab => Units.m,
+  :roof_space => Units.m,
+  :air_changes => PER_HOUR,
+  :roof_air_changes => PER_HOUR,
+)
+
+"Convert a `Units.jl` quantity `x` to a plain number in `unit`, or nothing when the dimensions don't match"
+in_unit(x::Units.Unit, unit) = begin
+  unit === nothing && return nothing
+  q = try x / unit catch; return nothing end
+  q isa Real && !(q isa Units.Unit) && isfinite(q) ? Float64(q) : nothing
+end
+
 """
 The page's value `x` as the plan's code: a length as millimetres with the
 unit, a number as it is, true or false, words as a string, and a list of
@@ -153,6 +177,21 @@ plan_text(x) = begin
     return "[" * join(each, ", ") * "]"
   end
   nothing
+end
+
+"""
+Like `plan_text(x)`, but also converts a thermal or rate quantity with units
+(like `2.5m²*K/W`, `4.0W/m²/K`, or `0.75/hr`) to its SI number when `name`
+is a known fabric parameter.
+"""
+plan_text(x, name::AbstractString) = begin
+  unit = get(FABRIC_UNITS, Symbol(julia_name(name)), nothing)
+  if unit !== nothing && x isa Units.Unit && !(x isa Units.ScalingUnit)
+    unit === Units.m && return plan_text(x)
+    v = in_unit(x, unit)
+    return v === nothing ? nothing : figures(v)
+  end
+  plan_text(x)
 end
 
 """
@@ -190,7 +229,7 @@ page_given(params, values::AbstractDict, tied=()) = begin
     haskey(values, id) || continue
     x = values[id]
     shown = try sprint(show, x, context=:compact => true) catch; string(x) end
-    text = plan_text(x)
+    text = plan_text(x, p.name)
     if text === nothing
       push!(notes, FromPage(name=p.name, shown=shown, why="It isn't a length, a number or words, so the plan keeps its own value"))
     else
@@ -413,4 +452,5 @@ sheet_edit(src::AbstractString, base, now) = begin
 end
 
 export Param, FromPage, plan_params, code_only, plan_text, julia_name, page_given, given_source, moved_back, Move,
-       param_rows, uses_of, remove_param, set_param, rename_param, add_param, renames, sheet_edit
+       param_rows, uses_of, remove_param, set_param, rename_param, add_param, renames, sheet_edit,
+       FABRIC_UNITS, in_unit
