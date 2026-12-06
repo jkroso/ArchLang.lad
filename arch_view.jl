@@ -806,6 +806,39 @@ end
 
 # --- Undo, finish and the 3D views -------------------------------------------------------
 
+"The text `s` with a line feed alone at the end of each line"
+plain(s::AbstractString) = replace(s, "\r\n" => "\n")
+
+"""
+The steps that Undo and Redo take in the plan of a file, as `(text, undo,
+redo)`, for the file's text: see Ladder's `file_view_history`.
+"""
+history(v::ArchView) = (plain(v.kept), map(plain, v.undo), map(plain, v.redo))
+
+"""
+Take the steps that ⌘Z takes in the file's text, which is `text` now, so that
+Undo in the plan takes back a change to the text.
+"""
+history!(v::ArchView, text, undo, redo) = begin
+  v.kept = String(text)
+  v.undo, v.redo = String[String(s) for s in undo], String[String(s) for s in redo]
+  length(v.undo) > UNDO_MOST && deleteat!(v.undo, 1:length(v.undo)-UNDO_MOST)
+  v
+end
+
+"""
+Read the file of the plan again when its page comes back from the file's
+text or its bytes. The steps that Undo takes stay. A change that the plan
+doesn't know, like one to the file's bytes, is one more step.
+"""
+reread_file!(v::ArchView) = begin
+  was, undo, redo = v.kept, copy(v.undo), copy(v.redo)
+  reload_file!(v)
+  v.undo, v.redo = undo, redo
+  plain(was) == plain(v.kept) || (push!(v.undo, was); empty!(v.redo))
+  v
+end
+
 can_undo(v::ArchView) = v.block_mode ? (e = host_editor(v); e !== nothing && hasproperty(e, :buf) && !isempty(e.buf.undo)) : !isempty(v.undo)
 can_redo(v::ArchView) = v.block_mode ? (e = host_editor(v); e !== nothing && hasproperty(e, :buf) && !isempty(e.buf.redo)) : !isempty(v.redo)
 
@@ -1541,6 +1574,6 @@ end
 export COMPILE_DEBOUNCE_SEC, EXPORT_FORMATS, EXPORT_BUTTONS, ArchView, compiled, give!, param_sheet!, left_row!,
        wire_canvas!, active_result, needs_3d, edited, env_status, glb_key, source_hash_hex, apply_canvas_source!, summary_text, lint_counts, tell_checks!,
        has_selection, select_object!, apply_inspector_edit!, pointed, made_for,
-       set_source!, save_file!, save_arch!, reload_file!, set_mode!, jump_to_line!,
+       set_source!, save_file!, save_arch!, reload_file!, reread_file!, history, history!, set_mode!, jump_to_line!,
        export_plan!, start_install_deps!, tick!, act!,
        compact, browsing, show_checks!, can_undo, can_redo, step!, finish_plan!, panel_insets, crumb_editor

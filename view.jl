@@ -8,7 +8,7 @@
 @use "./host" LADDER set_ladder! has_ladder ladder palette surface_back ui_label host_editor rasterize_svg forget_svg! notify_news! notify_toast! notify_untoast! values_of_page touch_lru!
 @use "./canvas" svg_cache_dir format_dim_human
 @use "./params" plan_params page_given FromPage
-@use "./arch_view" ArchView active_result edited set_source! save_file! reload_file! export_plan! tick! show_checks! give! compiled source_hash_hex
+@use "./arch_view" ArchView active_result edited set_source! save_file! reload_file! reread_file! history history! export_plan! tick! show_checks! give! compiled source_hash_hex
 @use "./energyplus" Fabric
 @use "./loads" => Yearly
 @use "./agent" => Agent
@@ -508,10 +508,16 @@ arch_reload_file!(e, path::AbstractString) = begin
   p = String(path)
   v = get(e.nodes, (:arch_file, p), nothing)
   if v isa ArchView && isfile(p)
-    reload_file!(v)
+    reread_file!(v)
   end
   nothing
 end
+
+"The steps that Undo takes in the plan of the file at `path`, for the file's text: see Ladder's `file_view_history`"
+arch_file_history(e, path::AbstractString) = history(arch_file_view(e, path))
+
+"Take the steps that ⌘Z takes in the text of the file at `path`: see Ladder's `file_view_history!`"
+arch_file_history!(e, path::AbstractString, text, undo, redo) = (history!(arch_file_view(e, path), text, undo, redo); nothing)
 
 preview_svg_key(res::PlanResult) = begin
   isempty(res.svg) && return nothing
@@ -945,6 +951,9 @@ install_methods!(L::Module) = begin
   isdefined(L, :file_view_label) && Core.eval(@__MODULE__, :($L.file_view_label(::ArchFile) = "the floor plan for the file"))
   isdefined(L, :leave_file_view!) && Core.eval(@__MODULE__, :($L.leave_file_view!(e, o::ArchFile) = arch_leave_file!(e, string(o.path))))
   isdefined(L, :reload_file_view!) && Core.eval(@__MODULE__, :($L.reload_file_view!(e, o::ArchFile) = arch_reload_file!(e, string(o.path))))
+  # One list of the steps that ⌘Z takes goes between the file's text and its view
+  isdefined(L, :file_view_history) && Core.eval(@__MODULE__, :($L.file_view_history(e, o::ArchFile) = arch_file_history(e, string(o.path))))
+  isdefined(L, :file_view_history!) && Core.eval(@__MODULE__, :($L.file_view_history!(e, o::ArchFile, text, undo, redo) = arch_file_history!(e, string(o.path), text, undo, redo)))
   isdefined(L, :file_preview) && Core.eval(@__MODULE__, :($L.file_preview(l, o::ArchFile, note) = arch_file_preview(l, o, note)))
   # What a plan says to the agent beside it, and the functions that it gives the agent's code: see agent.jl
   isdefined(L, :Offer) && Core.eval(@__MODULE__, quote

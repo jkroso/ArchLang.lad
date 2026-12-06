@@ -14,7 +14,7 @@
 @use "../engine" => ArchEngine
 @use "../canvas" svg_cache_dir
 @use "../model" RoomInfo PlanResult
-@use "../arch_view" set_source! set_mode! jump_to_line! tick! save_arch! browsing
+@use "../arch_view" set_source! set_mode! jump_to_line! tick! save_arch! browsing step!
 
 const ARCHLANG_DIR = normpath(joinpath(@__DIR__, ".."))
 
@@ -140,6 +140,8 @@ try
       @test !K.page_edited(e, o)
       @test any(l -> occursin("5200x4000", l), e.buf.lines)
       @test occursin("5200x4000", read(path, String))
+      # The change in the plan is a step that ⌘Z takes back in the text
+      @test length(e.buf.undo) == 1 && any(l -> occursin("4600x4000", l), e.buf.undo[1][1])
 
       # Edit in :text and step back up :text -> :file: saves & calls reload_file_view!
       idx = findfirst(l -> occursin("5200x4000", l), e.buf.lines)
@@ -156,6 +158,21 @@ try
       @test reloaded
       living = v.result.rooms[findfirst(r -> r.id == "living", v.result.rooms)]
       @test living.w ≈ 5600.0 atol=1.0
+      # The plan has the steps that the text had: Undo takes back the changes, and Redo makes them again
+      @test length(v.undo) == 1 && occursin("4600x4000", v.undo[1]) && occursin("5600x4000", v.kept) && !K.page_edited(e, o)
+      step!(v, nothing, :undo)
+      @test occursin("4600x4000", v.source) && isempty(v.undo) && K.page_edited(e, o)
+      step!(v, nothing, :redo)
+      @test occursin("5600x4000", v.source) && isempty(v.redo) && !K.page_edited(e, o)
+      # A change to the file while the page shows its bytes is one more step
+      K.file_level!(e, :hex)
+      write(path, replace(read(path, String), "5600x4000" => "5800x4000"))
+      K.file_level!(e, :file)
+      @test length(v.undo) == 2 && occursin("5600x4000", v.undo[2]) && occursin("5800x4000", v.source)
+      step!(v, nothing, :undo)
+      @test occursin("5600x4000", v.source)
+      K.file_level!(e, :text); K.file_level!(e, :file)
+      @test occursin("5600x4000", read(path, String)) && length(v.undo) == 1 && length(v.redo) == 1
 
       # Double-click jump_to_line! from :plan2d switches to :text at target line
       set_mode!(v, :plan2d)
