@@ -26,7 +26,7 @@
 # window, and waits on the code's thread for ArchLang's compiler.
 #
 # skill/ is ArchLang's own skill for agents, from the npm package
-# @chanmeng666/archlang 1.70.0, under its MIT licence: see skill/README.md.
+# @chanmeng666/archlang 1.71.1, under its MIT licence: see skill/README.md.
 # `reference` gives its parts.
 
 @use "github.com/jkroso/UI.jl" window_of redraw_in!

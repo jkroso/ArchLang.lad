@@ -16,7 +16,7 @@ radius width thickness label hinge swing slide open offset text close id flight 
 project drawn_by date number revision from as right-of left-of below above align gap uses floor
 rotate against segment side on into near anchor inset flush mirror height faces clear dir street
 hemisphere overhang rail boundary sill head except between and axis around facing containing
-equal depth stacked levels fixed status sheet slab look
+equal depth stacked levels fixed status sheet slab look datum ground
 """
 
 const ARCHLANG_KEYWORDS = join((strip(ARCHLANG_CONTROL), strip(ARCHLANG_ELEMENTS), strip(ARCHLANG_ATTRIBUTES)), " ")

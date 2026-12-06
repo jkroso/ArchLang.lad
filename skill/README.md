@@ -1,7 +1,7 @@
 # ArchLang's skill for agents
 
 These files are ArchLang's own skill for agents, copied from the npm package
-[@chanmeng666/archlang](https://www.npmjs.com/package/@chanmeng666/archlang) 1.70.0
+[@chanmeng666/archlang](https://www.npmjs.com/package/@chanmeng666/archlang) 1.71.1
 under its MIT licence (see `LICENSE`):
 
 - `SKILL.md` is the package's `skills/archlang/SKILL.md`: how a plan is written and checked.
