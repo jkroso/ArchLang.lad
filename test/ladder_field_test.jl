@@ -115,3 +115,37 @@ end
   key(Keys.enter)
   @test occursin("flush size 1m + 19cm x 500mm", v.source)
 end
+
+@testset "what ⌘Return makes of a length hangs under its field, whole" begin
+  K.RUN_WAIT[] = Inf
+  ran(code) = begin
+    click(field().code_box)
+    key(Keys.a, Keys.cmd)
+    typed(code)
+    frames(2)
+    before = rect(field())
+    key(Keys.enter, Keys.cmd)
+    frames(3)
+    (code_outcome!(field().code_box), before)
+  end
+  for code in ("1200mm*2.5e3", "(1200mm, 2400mm, 3600mm, 4800mm, 6000mm)")
+    o, before = ran(code)
+    # It shows all of its line, with no … at its end
+    @test o !== nothing && o.shown == o.brief && !endswith(o.shown, '…')
+    # The code keeps all of the field's width: it isn't pushed on to a second line
+    sub = field().code_box.sub
+    code == "1200mm*2.5e3" && @test length(sub.layout) == 1 && length(sub.layout[1].content.lines) == 1
+    # The field, and the panel that it's in, are as big as they were, however wide the box is
+    after = rect(field())
+    @test (after.width, after.height) == (before.width, before.height)
+    # The box is under the field, over the field under it, and takes a click there
+    r = rect(o)
+    @test r !== nothing && r.top >= after.top + after.height
+    # A box that would go past the window's right edge moves left
+    @test r.left + r.width <= w.size[1]
+    hit = K.hittest(w, (r.left + r.width / 2, r.top + r.height / 2))
+    @test hit === o
+    shot(code == "1200mm*2.5e3" ? "box_hangs" : "box_hangs_long")
+    key(Keys.escape)
+  end
+end
